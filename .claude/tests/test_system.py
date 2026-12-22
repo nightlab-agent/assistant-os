@@ -339,6 +339,67 @@ class TestGuards(Base):
         os.remove(self.path("notes", "cfg.md"))
         self.assertEqual(self.decide("git commit -m 'clean'"), {})
 
+    def test_commit_that_stages_by_itself_is_scanned(self):
+        def git(*args):
+            r = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"] + list(args),
+                               cwd=repo, capture_output=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+        def decision(command, sub=""):
+            out, _ = self.hook("guard.py", ["pre"], {"session_id": "c0c0c0c0", "tool_name": "Bash",
+                                                     "cwd": os.path.join(repo, sub), "tool_input": {"command": command}})
+            self.assertNotIn("a1B2c3D4", json.dumps(out))        # the value is never echoed
+            return out.get("permissionDecision")
+
+        def put(name, body):
+            with open(os.path.join(repo, name), "wb") as f:
+                f.write(body)
+
+        fake = ("key = 'sk-" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4" + "'\n").encode()
+        repo = tempfile.mkdtemp(prefix="guard-repo-")
+        self.addCleanup(shutil.rmtree, repo, True)
+        git("init", "-q")
+        os.mkdir(os.path.join(repo, "sub"))
+
+        put("leak.py", fake)                                      # untracked, and no commit yet
+        for cmd in ("git add leak.py && git commit -m x", "git add -A; git commit -m x", "git add .\ngit commit -m x",
+                    "# Don't add junk\ngit add -A\ngit commit -m 'x'",
+                    "git commit -m one && git add -A && git commit -m two",
+                    "cat > a.md <<EOF\nDon't\nEOF\ngit add -A && git commit -m x"):
+            self.assertEqual(decision(cmd), "deny", cmd)
+        self.assertEqual(decision("git add -A && git commit -m x", "sub"), "deny")
+        for cmd in ("git commit -m x", "git commit -am x", "git commit -m x && git add leak.py",
+                    "git commit -m 'git add leak.py; then -a'"):
+            self.assertIsNone(decision(cmd), cmd)                 # leak.py is not part of these
+
+        put("leak.py", b"key = None\n")
+        git("add", "leak.py")
+        git("commit", "-q", "-m", "clean")
+        put("leak.py", fake)                                      # tracked and changed
+        for cmd in ("git commit -am x", "git commit -qam x", "git commit -a -m x", "git commit --all -m x",
+                    "git commit \\\n  -am x", "git add leak.py && git commit -m x"):
+            self.assertEqual(decision(cmd), "deny", cmd)
+        for cmd in ("git commit -m x", "git commit -m 'use -a'", "git commit -ma", "git commit --amend -m x", "git commit --dry-run -a",
+                    "cat > a.md <<EOF\ngit commit -am x\nEOF"):
+            self.assertIsNone(decision(cmd), cmd)
+
+        other = os.path.join(repo, "other repo")                  # the folder that is committed counts
+        subprocess.run(["git", "clone", "-q", repo, other], capture_output=True)
+        for cmd in ('cd "other repo" && git commit -am x', 'git -C "other repo" commit -am x'):
+            self.assertIsNone(decision(cmd), cmd)
+        self.assertEqual(decision("cd .. && git commit -am x", "sub"), "deny")
+        git("config", "diff.relative", "true")
+        self.assertEqual(decision("git commit -am x", "sub"), "deny")
+        self.assertEqual(decision("git -C .. commit -am x", "other repo"), "deny")
+        shutil.rmtree(other, True)
+
+        put("leak.py", b"key = None\n")
+        put("image.bin", b"\0" + fake)
+        put("big.txt", b"x" * (1024 * 1024) + fake)
+        put(".gitignore", b"local.env\n")
+        put("local.env", fake)
+        self.assertIsNone(decision("git add -A && git commit -m x"))    # binary, too large, ignored
+
     def test_commit_reminder_is_quiet_after_work_log(self):
         out = self.decide("git commit -m x", event="post", sid="a0a0a0a0")
         self.assertIn("[Assume interruption]", out["additionalContext"])

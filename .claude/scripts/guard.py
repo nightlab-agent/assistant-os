@@ -43,20 +43,111 @@ def heredoc_python_write(data):
     return bool(WRITES.search(body) and ESCAPE.search(body))
 
 
+HEREDOC_BODY = re.compile(r"(<<-?\s*(['\"]?)(\w+)\2[^\n]*)\n(?:[\s\S]*?\n)??[ \t]*\3(?!\w)")
+QUOTED_OR_COMMENT = re.compile(r"'([^']*)'|\"((?:\\[\s\S]|[^\"\\])*)\"|(?<!\S)#[^\n]*")
+GIT_SUB = re.compile(r"\bgit(?:\.exe)?((?:\s+-[Cc]\s+\S+|\s+-(?![Cc]\s)\S+)*)\s+(add|stage|commit)(?=\s|$)(.*)")
+GIT_FOLDER = re.compile(r"\s-C\s+(\S+)")
+CD = re.compile(r"^[\s({]*(?:cd|pushd|Set-Location)\s+(\S+)", re.I)
+# -a alone or in a cluster (-am, -qam). Letters after -m, -F, -c, -C, -t, -S or -u are its value.
+COMMIT_ALL = re.compile(r"(?:^|\s)(?:--all|-[^-\smFcCtSu]*a\S*)(?=\s|$)")
+SCAN_FILE_MAX = 1024 * 1024
+SCAN_SECONDS = 3.5          # for all git calls and reads together: the hook is killed after 5 s
+
+
+def commit_scans(cmd, cwd):
+    """What to read for each commit in the command: (folder, tracked changes too, untracked too)."""
+    quoted = []
+
+    def hide(m):
+        # A message may hold "-a", ";" or the words "git add"; a quoted folder is still needed.
+        if m.group(0).startswith("#"):
+            return ""
+        quoted.append(m.group(1) if m.group(1) is not None else m.group(2))
+        return "QUOTED%d" % (len(quoted) - 1)
+
+    def folder(base, word):
+        m = re.match(r"QUOTED(\d+)$", word)
+        path = os.path.join(base, os.path.expanduser(quoted[int(m.group(1))] if m else word.rstrip(")")))
+        return path if os.path.isdir(path) else base
+
+    text = QUOTED_OR_COMMENT.sub(hide, HEREDOC_BODY.sub(r"\1", cmd))
+    text = re.sub(r"[\\`]\r?\n", " ", text)              # a continued line is one command
+    scans, staged = [], False
+    for part in re.split(r"[;&|\n]", text):
+        m = CD.search(part)
+        if m:
+            cwd = folder(cwd, m.group(1))
+        m = GIT_SUB.search(part)
+        if not m:
+            continue
+        if m.group(2) != "commit":
+            staged = True                   # `git add` with any path: all of it, no path parsing
+            continue
+        if "--dry-run" in m.group(3).split():
+            continue
+        where = cwd
+        for word in GIT_FOLDER.findall(m.group(1)):
+            where = folder(where, word)
+        scans.append((where, staged or bool(COMMIT_ALL.search(m.group(3))), staged))
+    return scans or [(cwd, False, False)]
+
+
+def git_out(args, cwd, deadline):
+    r = subprocess.run(["git"] + args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                       timeout=max(0.05, deadline - time.time()), creationflags=lib.NO_WINDOW)
+    return r.stdout or b""
+
+
+def diff_has_secret(cwd, deadline, *args):
+    # diff.relative would hide changes outside the current subfolder.
+    out = git_out(["-c", "diff.relative=false", "diff", "--unified=0", "--no-color"] + list(args),
+                  cwd, deadline).decode("utf-8", "replace")
+    return lib.has_secret("\n".join(l[1:] for l in out.splitlines()
+                                    if l.startswith("+") and not l.startswith("+++")))
+
+
+def untracked_has_secret(cwd, deadline):
+    # From the top of the repository: `git add -A` in a subfolder stages the whole tree.
+    top = os.fsdecode(git_out(["rev-parse", "--show-toplevel"], cwd, deadline)).rstrip("\r\n")
+    if not top:
+        return False
+    for name in git_out(["ls-files", "--others", "--exclude-standard", "-z"], top, deadline).split(b"\0"):
+        if time.time() > deadline:
+            return False
+        path = os.path.join(top, os.fsdecode(name))
+        try:
+            if not name or os.path.islink(path) or not os.path.isfile(path) \
+                    or os.path.getsize(path) > SCAN_FILE_MAX:
+                continue
+            with open(path, "rb") as f:
+                body = f.read()
+        except OSError:
+            continue
+        if b"\0" not in body[:8192] and lib.has_secret(body.decode("utf-8", "replace")):
+            return True
+    return False
+
+
 def secret_in_staged(data):
-    """On `git commit`: do the staged added lines contain something that looks like a secret?"""
+    """On `git commit`: do the lines it would add contain something that looks like a secret?
+
+    The guard runs before the command, so `commit -a` and `git add ... && git commit` have staged
+    nothing yet. For those the working tree is read as well.
+    """
     cmd = (data.get("tool_input") or {}).get("command") or ""
     if not COMMIT_RE.search(cmd):
         return False
+    deadline = time.time() + SCAN_SECONDS
     try:
-        r = subprocess.run(["git", "diff", "--cached", "--unified=0", "--no-color"],
-                           cwd=data.get("cwd") or lib.ROOT, capture_output=True, timeout=4,
-                           encoding="utf-8", errors="replace", creationflags=lib.NO_WINDOW)
+        for cwd, changed, untracked in commit_scans(cmd, data.get("cwd") or lib.ROOT):
+            # Index and working tree apart, not `diff HEAD`: that fails before the first commit.
+            if (diff_has_secret(cwd, deadline, "--cached")
+                    or changed and diff_has_secret(cwd, deadline)
+                    or untracked and untracked_has_secret(cwd, deadline)):
+                return True
     except (OSError, subprocess.TimeoutExpired):
-        return False
-    added = "\n".join(l[1:] for l in (r.stdout or "").splitlines()
-                      if l.startswith("+") and not l.startswith("+++"))
-    return lib.has_secret(added)
+        pass
+    return False
 
 
 MCP_ADD = re.compile(r"\bclaude\s+mcp\s+add\b|\bmcp(\.exe)?\s+add\b")

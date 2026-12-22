@@ -17,7 +17,7 @@
       "builtin": "secret_in_staged",
       "action": "deny",
       "lesson": "secret-scan-before-commit",
-      "message": "The staged changes look like they contain a secret (key, token or password). Unstage that file or remove the value, then commit. Report the KIND of secret to the user, never the value."
+      "message": "The changes to commit look like they contain a secret (key, token or password). Unstage that file or remove the value, then commit. With `git add` in the same command every changed file counts: run `git add` first and commit in a separate command. Report the KIND of secret to the user, never the value."
     },
     {
       "id": "force-push",

@@ -12,6 +12,7 @@ first, and so must every commit.
 was pushed before anyone looked.
 
 **How to apply:** The `secret-in-commit` guard blocks `git commit` when staged lines look like a
-secret. When it fires: unstage the file or remove the value, tell the user which KIND of secret
-it was (API key, token, password), never print the value. Keep secrets in `private/` (git-ignored)
+secret. With `commit -a` or `git add` in the same command it reads the other changed files too.
+When it fires: unstage the file or remove the value, tell the user which KIND of secret it was
+(API key, token, password), never print the value. Keep secrets in `private/` (git-ignored)
 or outside the folder.

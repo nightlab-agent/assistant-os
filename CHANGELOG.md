@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.2
+
+- **Guard, secret scan:** `git commit -am` and `git add ... && git commit` in one command are now
+  scanned too. Nothing is staged yet when the guard runs, so both used to pass.
+
 ## v0.2.1
 
 - **Security, brain-web:** the page now refuses requests whose `Host` header is not `127.0.0.1` or
