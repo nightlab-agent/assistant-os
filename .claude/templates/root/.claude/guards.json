@@ -1,5 +1,5 @@
 {
-  "_comment": "Tool guards. An instruction in CLAUDE.md is advice; a hook is certain. When a lesson exists and the mistake happens AGAIN, turn the lesson into a guard here. Fields: id, event (pre|post), tools (tool names; omit = any matched tool), field (command|file_path, default command), pattern (regex, case-insensitive) OR builtin (python function in guard.py), unless (regex that cancels the match), action (deny|ask|remind), message, lesson (lesson slug: every deny/ask is logged as a `recurred` verdict for it), quiet_minutes (remind at most this often), module (only active when that module is enabled).",
+  "_comment": "Tool guards. An instruction in CLAUDE.md is advice; a hook is certain. When a lesson exists and the mistake happens AGAIN, turn the lesson into a guard here. Fields: id, event (pre|post), tools (tool names; omit = any matched tool), field (command|file_path, default command), pattern (regex, case-insensitive) OR builtin (python function in guard.py), unless (regex that cancels the match; with recursive_delete it must match every target), action (deny|ask|remind), message, lesson (lesson slug: every deny/ask is logged as a `recurred` verdict for it), quiet_minutes (remind at most this often), module (only active when that module is enabled).",
   "guards": [
     {
       "id": "heredoc-python-write",
@@ -39,7 +39,7 @@
       "id": "recursive-delete",
       "event": "pre",
       "tools": ["Bash", "PowerShell"],
-      "pattern": "\\brm\\s+(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r)\\b|\\bRemove-Item\\b[^|;]*-Recurse|\\brmdir\\s+/s\\b|\\bdel\\s+/s\\b",
+      "builtin": "recursive_delete",
       "unless": "(node_modules|__pycache__|\\.pytest_cache|[\\\\/]te?mp[\\\\/]|scratchpad|\\bdist\\b|\\bbuild\\b|\\.state)",
       "action": "ask",
       "message": "Recursive delete. Show the user what is in the target and make sure a backup exists before deleting."

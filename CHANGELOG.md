@@ -4,6 +4,10 @@
 
 - **Work log:** Recap reports invalid arguments without a traceback and interprets unzoned
   timestamps as local time in both arguments and stored records.
+- **Guard, recursive delete:** `rm -r`, `rm -r -f`, `rm --recursive` and `find ... -delete` now ask
+  too. Folders such as `dist` or `node_modules` pass only when every target is one of them.
+  An update keeps your own guards, so on an existing install replace the `pattern` line of
+  `recursive-delete` in `.claude/guards.json` with `"builtin": "recursive_delete",`.
 
 ## v0.2.2
 

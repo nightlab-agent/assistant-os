@@ -373,6 +373,27 @@ class TestGuards(Base):
                     "git checkout -- notes/a.md", "rm -rf notes", "Remove-Item notes -Recurse -Force"):
             self.assertEqual(self.decide(cmd).get("permissionDecision"), "ask", cmd)
 
+    def test_recursive_delete_reads_flags_and_targets(self):
+        for cmd in ("rm -r notes", "rm -r -f notes", "rm --recursive --force notes", "rm -f -vR notes", "rm notes -r",
+                    "find notes -delete", "find . -name '*.md' -delete", "find . ! -name dist -delete",
+                    "find notes -exec rm -rf {} +", "rm -rf notes && npm run build", "npm run build; rm -rf notes",
+                    "rm -rf dist notes", "rm -rf dist \\\n  notes", "rm -rf dist 2>&1 notes", "ls dist | xargs rm -rf",
+                    "bash -c 'rm -rf notes'", "git rm -rf notes", "Remove-Item -Recurse:$true dist, notes",
+                    "rmdir /s /q notes", "rmdir /q /s notes", "echo 'a # b'; rm -rf notes", "rm -rf dist\nrm -rf notes",
+                    "if (Test-Path .git) { Remove-Item .git -Recurse -Force }", "find . -name .git -exec rm -r {} +",
+                    'Remove-Item "notes #1" -Recurse', 'Remove-Item "Q&A" -Recurse', "ls -->\nrm -rf notes",
+                    'powershell -Command "Remove-Item notes -Recurse"', "# the old `notes`\nrm -rf notes",
+                    "# in C:\\work\\\nrm -rf notes", "bash <<< 'rm -rf notes'", "Remove-Item dist,\nnotes -Recurse",
+                    'Remove-Item "C:\\notes\\" -Recurse; Write-Host "done"'):
+            self.assertEqual(self.decide(cmd).get("permissionDecision"), "ask", cmd)
+        for cmd in ("rm -rf dist build", "rm -rf ./dist 2>/dev/null || true", "rm -r dist # old notes", "(rm -rf dist)", "rm -rf dist; ls notes", "bash -c 'rm -rf dist && ls notes'", "git -C x rm -r notes",
+                    "if (Test-Path dist) { Remove-Item dist -Recurse }", "find dist -name '*.map' -delete", "rm -rf dist \\\n  build && ls notes",
+                    'rm -rf "/tmp/my notes"', "find . -name __pycache__ -exec rm -rf {} +", "find dist -delete",
+                    "find notes -name '*.md'", "rm notes/a.md", "rm -f notes/a.md", "tool run --rm -r notes",
+                    "git rm -r --cached notes", "rmdir /s /q dist", "Remove-Item -Force notes/a.md",
+                    "Remove-Item -Recurse -Force dist -ErrorAction SilentlyContinue"):
+            self.assertEqual(self.decide(cmd), {}, cmd)
+
     def test_heredoc_python_write_is_denied_and_counted(self):
         cmd = "python - <<'EOF'\nopen('x.cs','w').write('a\\nb')\nEOF"
         out = self.decide(cmd)

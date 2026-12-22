@@ -34,7 +34,7 @@ WRITES = re.compile(r"\.write\(|write_text\(|open\([^)]*['\"][wa]\+?['\"]")
 ESCAPE = re.compile(r"\\[nrtdsbwx0'\"]")
 
 
-def heredoc_python_write(data):
+def heredoc_python_write(data, guard):
     cmd = (data.get("tool_input") or {}).get("command") or ""
     m = HEREDOC.search(cmd)
     if not m or not PYTHON.search(cmd):
@@ -128,7 +128,7 @@ def untracked_has_secret(cwd, deadline):
     return False
 
 
-def secret_in_staged(data):
+def secret_in_staged(data, guard):
     """On `git commit`: do the lines it would add contain something that looks like a secret?
 
     The guard runs before the command, so `commit -a` and `git add ... && git commit` have staged
@@ -150,12 +150,64 @@ def secret_in_staged(data):
     return False
 
 
+DELETE = re.compile(r"(?<![\w.-])(?:rm|rmdir|del|Remove-Item)\s+(.*)", re.I)
+FIND = re.compile(r"(?<![\w.-])find\s+(.*)")
+# -r alone or in a cluster (-rf, -vR), --recursive, PowerShell's -Recurse, cmd's /s. Not -Force.
+RECURSIVE = re.compile(r"(?:-[dfivx]*r[a-z]*(?::\$true)?|--r[a-z]*|(?:/[a-z])*/s(?:/[a-z])*)[\\_\"')}]*$", re.I)
+WORD = re.compile(r"(?:\"[^\"]*\"|'[^']*'|[^\s,\"']|[\"'])+")
+GIT_BEFORE = re.compile(r"(?<![\w.-])git(?:\.exe)?(?:\s+-[Cc]\s+\S+|\s+-\S+)*\s+$")
+NOT_A_TARGET = re.compile(r"(?<![\d<])(?!<<<)&?\d*[<>]+&?[ \t]*[^\s;&|]*|\s-(?:ErrorAction|EA)\s+\w+", re.I)
+
+
+def recursive_delete(data, guard):
+    """A recursive delete, unless every target matches the guard's `unless`."""
+    def plain(m):
+        # A quoted name may hold "#" or "&". A quoted command (bash -c "rm ...") is read as it is.
+        text = m.group(0)
+        if text.startswith("#"):
+            return ""
+        return text if DELETE.search(text) else re.sub(r"[#;&|<>\n]", "_", text)
+
+    def listed(words):
+        return bool(words) and all(re.search(guard.get("unless") or r"(?!)", w, re.I) for w in words)
+
+    cmd = (data.get("tool_input") or {}).get("command") or ""
+    if not (DELETE.search(cmd) or FIND.search(cmd)):
+        return False
+    # Comments go first: the shell does not continue one, even when it ends in a backtick.
+    text = re.sub(r"(?:[\\`]|(?<=,))\r?\n", " ", QUOTED_OR_COMMENT.sub(plain, cmd))
+    # Redirections go before the split: the & in 2>&1 does not end the command.
+    for part in re.split(r"[;&|\n]", NOT_A_TARGET.sub(" ", text)):
+        rm, find = DELETE.search(part), FIND.search(part)
+        words = WORD.findall(rm.group(1)) if rm else []
+        if any(RECURSIVE.match(w) for w in words):
+            # `git rm -r` refuses to drop changed files unless it is forced.
+            if GIT_BEFORE.search(part[:rm.start()]) and not re.search(r"\s(-\w*f|--force)", part):
+                continue
+        elif not (find and re.search(r"\s-delete\b", part)):
+            continue
+        if find and (not rm or find.start() < rm.start()):
+            folders, names = find_targets(WORD.findall(find.group(1)))
+            if not listed(folders) and not listed(names):
+                return True
+        elif not listed([w for w in words if not re.match(r"-|(?:/[a-z])+$|[(){}]+$", w, re.I)]):
+            return True
+    return False
+
+
+def find_targets(words):
+    """The folders `find` starts from, and the names it is limited to (none if it can match others)."""
+    start = next((i for i, w in enumerate(words) if re.match(r"[-(!\\]", w)), len(words))
+    names = [b for a, b in zip(words, words[1:]) if a in ("-name", "-iname", "-path", "-ipath")]
+    return words[:start], [] if {"!", "\\!", "-not", "-o", "-or"} & set(words) else names
+
+
 MCP_ADD = re.compile(r"\bclaude\s+mcp\s+add\b|\bmcp(\.exe)?\s+add\b")
 MCP_WRITE = re.compile(r"mcpServers[\s\S]*(json\.dump|\.write\(|Set-Content|Out-File)")
 MCP_FILE = re.compile(r"\.claude\.json$|\.mcp\.json$|[\\/]\.config[\\/]mcp[\\/]servers\.json$")
 
 
-def mcp_add(data):
+def mcp_add(data, guard):
     ti = data.get("tool_input") or {}
     if data.get("tool_name") in ("Edit", "Write"):
         return bool(MCP_FILE.search(ti.get("file_path") or ""))
@@ -164,7 +216,7 @@ def mcp_add(data):
 
 
 BUILTINS = {"heredoc_python_write": heredoc_python_write, "secret_in_staged": secret_in_staged,
-            "mcp_add": mcp_add}
+            "mcp_add": mcp_add, "recursive_delete": recursive_delete}
 
 
 # ---------------------------------------------------------------- engine
@@ -185,7 +237,7 @@ def matches(g, data):
         return False
     if g.get("builtin"):
         fn = BUILTINS.get(g["builtin"])
-        return bool(fn and fn(data))
+        return bool(fn and fn(data, g))
     text = str((data.get("tool_input") or {}).get(g.get("field", "command")) or "")
     if not text or not g.get("pattern"):
         return False
