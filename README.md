@@ -29,7 +29,8 @@ This system takes a different line: **an instruction is advice, a hook is certai
 
 ## Install
 
-Requirements: Claude Code, Python 3.8+ and git on PATH. Windows, macOS, Linux.
+Requirements: Claude Code, Python 3.8+ and git on PATH. Windows, macOS, Linux. The commands below
+say `python`; on macOS and most Linux systems type `python3`.
 
 **Give this to Claude Code** (in any folder):
 
@@ -69,8 +70,9 @@ projects. Other folders behave exactly as before.
 One module is the exception and says so before acting: `mcp-hub` edits your global MCP
 configuration (see below).
 
-`--detach` renames the git remote `origin` to `upstream`, so your private notes cannot be pushed
-to this public repository by accident. Add your own private remote if you want backups or sync.
+`--detach` renames the git remote `origin` to `upstream` and disables pushing to it, so your private
+notes cannot be pushed to this public repository by accident. Add your own private remote if you want
+backups or sync.
 
 ## What is in the folder
 
@@ -160,7 +162,7 @@ settings are generated from one definition file, so two machines never drift apa
 
 ### Doctor and tests
 `doctor.py` checks health by outside observation: it runs each hook with JSON on stdin and
-inspects the real output. `test_system.py` (42 tests) installs the system in a temporary copy
+inspects the real output. `test_system.py` installs the system in a temporary copy
 and exercises it end to end. Background failures are written to a health file and shown at
 the next session start instead of failing silently.
 
@@ -178,9 +180,24 @@ Choose at setup; change later with `python .claude/scripts/setup.py enable|disab
 | `daily-log` | A log entry per session in `log/daily/`. Optional model mode also compares the conversation with memory and leaves a suggestion for next time. | model mode uses a little Claude quota |
 | `sync` | Pull at session start, commit and push at session end, to your private remote. Reports divergence; refuses to push to the public template. | needs a private git remote |
 | `workers` | Long reading, counting, classifying and mechanical conversion go to free models through the [OpenCode](https://opencode.ai) CLI or any OpenAI-compatible endpoint. Claude plans, verifies, rates and writes. | text is sent to a third party; free tiers have limits |
-| `mcp-hub` | Rarely used MCP servers move behind one local proxy ([avelino/mcp](https://github.com/avelino/mcp)) that starts them on first call and stops them when idle. | **changes global config**: `~/.claude.json`, `~/.config/mcp/`, `~/.mcp-proxy/` (backed up, dry run by default, one command to undo) |
+| `mcp-hub` | Rarely used MCP servers move behind one local proxy ([avelino/mcp](https://github.com/avelino/mcp)) that starts them on first call and stops them when idle. | **changes global config**: `~/.claude.json`, `~/.config/mcp/`, `~/.mcp-proxy/`, `~/.chrondb/` (backed up, dry run by default, one command to undo) |
 | `lesson-areas` | Field-specific lessons go to `memory/lessons/INDEX-<area>.md`; touching a matching file (extension or path pattern from `areas.json`) injects that index once per session, so `INDEX.md` stays short as lessons grow. | none |
 | `brain-web` | Read-only local web view of memory, lessons, work log, scorecard and health. | opens `127.0.0.1:8787` |
+
+### Sync between machines
+
+Create an **empty private** repository, then in the folder:
+
+```bash
+python .claude/scripts/setup.py enable sync
+git remote add origin <your private repository>
+```
+
+The next session end makes the first push. On another machine, clone that private repository, run
+`python .claude/scripts/machine.py setup` in it once, and open Claude Code there: hooks are written per
+machine and are not in git. When both machines changed the same lines, sync stops, leaves both versions
+in place and tells you what to do; it never picks a side. Archives, media and other binary files, and
+anything over 5 MB, are not synced: commit those by hand.
 
 ## Skills
 
@@ -232,7 +249,7 @@ backed up first.
 
 Delete `.claude/settings.local.json` and the hooks stop. Your notes are plain Markdown and stay
 readable without the system. If you used `mcp-hub`: `python .claude/scripts/mcp_hub.py restore
---apply` and `autostart --remove --apply` first.
+--apply`, `autostart --remove --apply` and `stop` first.
 
 ## Limits, stated plainly
 

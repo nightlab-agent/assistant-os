@@ -1,4 +1,5 @@
-"""Daily log: one entry per session in log/daily/YYYY-MM-DD.md. Runs detached at session end
+"""Daily log: one entry per session in log/daily/YYYY-MM-DD-<machine>.md (a file of its own per
+machine, so two of them never conflict in `sync`). Runs detached at session end
 and before compaction (started by hook.py when the `daily-log` module is on).
 
   python daily_log.py <transcript path>
@@ -110,7 +111,7 @@ def memory_part(name, n):
 
 
 def write_entry(summary, label=""):
-    path = os.path.join(DAILY_DIR, lib.today() + ".md")
+    path = os.path.join(DAILY_DIR, "%s-%s.md" % (lib.today(), lib.machine_name()))
     old = lib.read_text(path, "")
     head = old or "---\ntype: daily-log\ncreated: %s\n---\n\n# %s\n\n" % (lib.today(), lib.today())
     lib.write_text(path, head + "## Session %s%s\n\n%s\n\n" % (time.strftime("%H:%M"), label, summary))

@@ -11,12 +11,14 @@ memory and the mistake was still attempted. That number is what the scorecard wa
 A guard never crashes the tool call: on any internal error it stays silent (exit 0) and writes
 the error to health.json. Blocking a tool must always be a deliberate rule, never a bug.
 """
+import io
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import tokenize
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lib  # noqa: E402
@@ -26,21 +28,61 @@ QUIET_DIR = os.path.join(lib.STATE_DIR, "guard-quiet")
 COMMIT_RE = re.compile(r"\bgit\b[^|;&]*\bcommit\b")
 
 # ---------------------------------------------------------------- builtins
-HEREDOC = re.compile(r"<<-?\s*['\"]?\w+")
-PYTHON = re.compile(r"\bpython3?(\.exe)?\b")
+HEREDOC = re.compile(r"(?<!<)<<-?[ \t]*(['\"]?)(\w+)\1")
+PYTHON = re.compile(r"(?:^|[\s/\\])python[\d.]*(?:\.exe)?(?=\s|$)")
+QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")
 # `.replace(` is deliberately absent: read-only one-liners like print(s.replace('\n',' '))
 # were 9 of 236 past blocks, all false alarms, each one costing a turn.
 WRITES = re.compile(r"\.write\(|write_text\(|open\([^)]*['\"][wa]\+?['\"]")
 ESCAPE = re.compile(r"\\[nrtdsbwx0'\"]")
 
 
-def heredoc_python_write(data, guard):
-    cmd = (data.get("tool_input") or {}).get("command") or ""
-    m = HEREDOC.search(cmd)
-    if not m or not PYTHON.search(cmd):
+def escape_in_plain_string(code):
+    """Is there a backslash escape in a string that is NOT raw? None if the code cannot be read.
+    A raw string keeps its backslashes, so its text reaches the file as written."""
+    starts = {getattr(tokenize, n, None) for n in ("FSTRING_START", "TSTRING_START")} - {None}
+    middles = {getattr(tokenize, n, None) for n in ("FSTRING_MIDDLE", "TSTRING_MIDDLE")} - {None}
+    ends = {getattr(tokenize, n, None) for n in ("FSTRING_END", "TSTRING_END")} - {None}
+    raw = []                        # Python 3.12+ splits an f-string into start, middle and end
+    try:
+        for t in tokenize.generate_tokens(io.StringIO(code).readline):
+            if t.type == tokenize.ERRORTOKEN:      # before 3.12 broken code gives this, not an exception
+                return None
+            if t.type == tokenize.STRING:
+                if "r" not in re.match(r"[A-Za-z]*", t.string).group(0).lower() and ESCAPE.search(t.string):
+                    return True
+            elif t.type in starts:
+                raw.append("r" in t.string.lower())
+            elif t.type in ends:
+                raw.pop()
+            elif t.type in middles and not raw[-1] and ESCAPE.search(t.string):
+                return True
         return False
-    body = cmd[m.end():]
-    return bool(WRITES.search(body) and ESCAPE.search(body))
+    except (tokenize.TokenError, SyntaxError):
+        return None
+
+
+def heredoc_python_write(data, guard):
+    """A heredoc whose body Python runs, that writes a file and has an escape Python would interpret.
+    `cat > x.py <<'EOF'` stores the text as it is: that is the way around this guard, not a mistake."""
+    cmd = ((data.get("tool_input") or {}).get("command") or "").replace("\r\n", "\n")
+    pos = 0
+    while True:
+        m = HEREDOC.search(cmd, pos)
+        line_end = cmd.find("\n", m.end()) if m else -1
+        if line_end < 0:
+            return False
+        end = re.compile(r"^[ \t]*%s[ \t]*$" % re.escape(m.group(2)), re.M).search(cmd, line_end + 1)
+        body = cmd[line_end + 1:end.start() if end else len(cmd)]      # what follows is not Python's input
+        before, after = (QUOTED.sub(lambda q: re.sub(r"[;&|$]", " ", q.group(0)[1:-1]), text) for text in
+                         (cmd[pos:m.start()].replace("\\\n", " ").rsplit("\n", 1)[-1], cmd[m.end():line_end]))
+        fed = [re.split(r"\$\(|[;&|]", before)[-1]] + re.findall(r"(?<!\|)\|(?!\|)([^;&|]*)", after)
+        if any(PYTHON.search(command) for command in fed) and WRITES.search(body):
+            # quoted tag: the shell leaves the body alone, so only Python's own reading matters
+            found = escape_in_plain_string(body) if m.group(1) else None
+            if ESCAPE.search(body) if found is None else found:
+                return True
+        pos = end.end() if end else len(cmd)
 
 
 HEREDOC_BODY = re.compile(r"(<<-?\s*(['\"]?)(\w+)\2[^\n]*)\n(?:[\s\S]*?\n)??[ \t]*\3(?!\w)")

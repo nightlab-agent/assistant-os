@@ -2,12 +2,46 @@
 
 ## Unreleased
 
-- **Work log:** Recap reports invalid arguments without a traceback and interprets unzoned
-  timestamps as local time in both arguments and stored records.
 - **Guard, recursive delete:** `rm -r`, `rm -r -f`, `rm --recursive` and `find ... -delete` now ask
   too. Folders such as `dist` or `node_modules` pass only when every target is one of them.
   An update keeps your own guards, so on an existing install replace the `pattern` line of
   `recursive-delete` in `.claude/guards.json` with `"builtin": "recursive_delete",`.
+
+## v0.2.4
+
+- **MCP hub:** the first `start` downloads a library before the proxy answers; `start` now waits for it and
+  says so instead of failing after 10 seconds. A proxy that stops at once is reported right away.
+  `stop` no longer says "stopped" while the proxy is still there: on Linux it ignored the polite signal.
+  The list of places the module touches now includes `~/.chrondb/`.
+- **Doctor:** no longer asks for a running hub when no server is behind it, for example after `restore`.
+- **After a compaction** the session gets its own last five work records back, so finished work is not redone.
+- **Heredoc guard:** fewer false alarms. It reads only the text Python runs, and leaves raw strings,
+  comments and `cat > file` alone.
+- **Windows:** update, `brain_web.py stop` and the MCP measurement no longer flash console windows; a test
+  keeps it that way.
+
+## v0.2.3
+
+- **Work log:** Recap reports invalid arguments without a traceback and interprets unzoned
+  timestamps as local time in both arguments and stored records.
+- **Security, setup `--detach`:** a plain `git push` could still reach the public template, because git
+  moves the branch's tracking along with a renamed remote. Pushing to `upstream` is now disabled. The
+  update repairs folders that were detached earlier. Update if you used `--detach` or `sync`.
+- **Sync:** the documented setup (`git remote add origin <url>`) never pushed; it now does. When two
+  machines changed the same lines, sync no longer leaves conflict markers in notes or commits them, and
+  one skipped file no longer holds back the rest.
+- **Daily log:** one file per machine and day (`YYYY-MM-DD-<machine>.md`), so two machines do not conflict.
+- **Update:** an update that was interrupted half way can be rolled back; a rollback keeps guards you
+  wrote after the update; applying the version you already have changes nothing.
+- **Setup:** an installed skill you edited is kept in `.claude/.state/skills-<timestamp>/` before it is
+  replaced. `status` tells when this machine has no hooks yet.
+- **Onboarding:** changing a name or the language later also updates `CLAUDE.md` and `Core.md`.
+- **MCP hub:** `move --port N`, `stop` and `restart`. `start` tells another program on the port from the
+  proxy, and says when a server moved later needs a restart.
+- **Secret check:** recognises more token formats (Stripe, Hugging Face, npm, Groq, xAI, Replicate, Docker
+  Hub, Supabase, Google OAuth, NVIDIA, `Bearer ...`, Azure account keys).
+- **Workers:** the message names the missing piece: no key file, empty key file, broken `workers.json`,
+  missing `--file`.
 
 ## v0.2.2
 

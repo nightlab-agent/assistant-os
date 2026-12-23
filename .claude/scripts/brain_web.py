@@ -219,7 +219,8 @@ def main(argv):
             try:
                 if os.name == "nt":
                     import subprocess
-                    subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
+                    subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
+                                   creationflags=lib.NO_WINDOW)
                 else:
                     os.kill(pid, 15)
             except OSError:

@@ -23,6 +23,7 @@ DAYS = 30
 TERMINALS = 3
 FREQUENT_CALLS = 300   # more than this in 30 days: used in almost every session
 HEAVY_MB = 60          # heavier than this per terminal is a hub candidate
+NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 
 def usage_count(name):
@@ -56,7 +57,7 @@ def tree_ram_mb(pid):
         "($all|?{$ids -contains $_.ProcessId}|Measure-Object WorkingSetSize -Sum).Sum" % pid
     )
     out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                         capture_output=True, text=True, timeout=60).stdout.strip()
+                         capture_output=True, text=True, timeout=60, creationflags=NO_WINDOW).stdout.strip()
     try:
         return int(float(out) / 2**20)
     except ValueError:
@@ -66,7 +67,7 @@ def tree_ram_mb(pid):
 def measure(command, wait):
     """Start the server, send initialize, wait, measure tree RAM, kill."""
     p = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, shell=(os.name == "nt"))
+                         stderr=subprocess.DEVNULL, shell=(os.name == "nt"), creationflags=NO_WINDOW)
     init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                        "clientInfo": {"name": "mcp_placement", "version": "1"}}}
@@ -78,7 +79,8 @@ def measure(command, wait):
     time.sleep(wait)
     mb = tree_ram_mb(p.pid)
     if os.name == "nt":
-        subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True)
+        subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True,
+                       creationflags=NO_WINDOW)
     else:
         try:
             p.kill()

@@ -15,8 +15,10 @@ PY --version                         # 3.8+
 git --version
 PY .claude/scripts/setup.py status   # JSON: installed?, modules, missing tools
 ```
-If Python is missing, stop and tell the user how to install it. If `installed` is already true,
-skip to step 6 (reconfigure); if only the profile is incomplete, do step 3 and stop.
+If Python is missing, stop and tell the user how to install it. If `installed` is true but
+`hooks_on_this_machine` is false, this is a clone of their own repository on another machine: run
+`PY .claude/scripts/machine.py setup`, ask them to open a new session, and stop. If `installed` is
+already true, skip to step 6 (reconfigure); if only the profile is incomplete, do step 3 and stop.
 
 ## 2. Introduce yourself and the system (short)
 In about ten lines, in their language:
@@ -52,7 +54,7 @@ keep the answers and save them right after step 4).
    `mcp-hub`, `sync`, `daily-log`, `brain-web` with their cost stated (external tool, touches
    files outside the folder, needs a private remote, uses Claude quota, opens a local port).
 6. **Detach from the public repo?** — recommended yes: renames git remote `origin` to
-   `upstream` so private notes cannot be pushed to the public template by accident.
+   `upstream` and disables pushing to it, so private notes cannot reach the public template.
 
 Anything they do not want to answer now is fine: leave it. **Missing required fields are
 reminded at every session start** until filled; a field they refuse outright →
@@ -73,7 +75,8 @@ Then, per module the user picked:
 - `workers` and OpenCode is missing → tell them how to install it (https://opencode.ai), then
   `PY .claude/scripts/machine.py setup`.
 - `mcp-hub` → open the `mcp-hub` skill and follow it (it shows what it will change first).
-- `sync` → ask for their **private** remote URL: `git remote add origin <url>`. Never the public one.
+- `sync` → ask for the URL of an **empty private** repository: `git remote add origin <url>`. Never the
+  public one. Check that `git config user.name` and `user.email` are set; without them git cannot commit.
 
 If the user arrived with a setup brief from their team (a pasted onboarding prompt or a file it
 points to), follow it after this step: it may add skills, MCP servers or a shared-brain connection.

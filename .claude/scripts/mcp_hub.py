@@ -5,6 +5,7 @@ backend instead of starting its own copy of every server.
 THIS IS THE ONE SCRIPT THAT WORKS OUTSIDE THE PROJECT FOLDER. It touches:
   ~/.mcp-proxy/                the proxy binary, its log, the list of servers it took over (for undo)
   ~/.config/mcp/servers.json   the proxy's server list
+  ~/.chrondb/                  a library the proxy itself downloads on its first start (94 MB on Linux)
   ~/.claude.json               your global Claude Code config (backed up before every change)
   autostart entry              Startup folder (Windows) / LaunchAgent (macOS) / systemd user unit (Linux)
 Nothing changes without --apply. Every command prints what it will do first.
@@ -13,7 +14,9 @@ Nothing changes without --apply. Every command prints what it will do first.
   python mcp_hub.py plan                       your global MCP servers + 30-day usage + recommendation
   python mcp_hub.py install [--apply] [--tag T]   download the proxy binary from GitHub releases
   python mcp_hub.py move <server> [...] [--apply] move servers behind the hub, add the `hub` entry
-  python mcp_hub.py start                      start the proxy now (detached)
+  python mcp_hub.py move --port N [--apply]    use another port than 8765 (also together with servers)
+  python mcp_hub.py start                      start the proxy now (detached); the first start can take minutes
+  python mcp_hub.py stop | restart             the proxy reads its server list only when it starts
   python mcp_hub.py autostart [--remove] [--apply]   start the proxy at login
   python mcp_hub.py restore [<server> ...] [--apply] undo `move` (all servers if none named)
 
@@ -26,13 +29,18 @@ upstream on 2026-11-09; use a release newer than that (install picks the newest 
 pre-releases included, on Windows).
 """
 import hashlib
+import http.client
 import json
 import os
 import platform
+import re
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -45,24 +53,53 @@ SERVERS = os.path.join(HOME, ".config", "mcp", "servers.json")
 CLAUDE_JSON = os.path.join(HOME, ".claude.json")
 REMOVED = os.path.join(PROXY_DIR, "removed-servers.json")
 LOGFILE = os.path.join(PROXY_DIR, "serve.log")
-ADDR = "127.0.0.1:8765"
-HUB_ENTRY = {"type": "sse", "url": "http://%s/mcp/sse" % ADDR}
+DEFAULT_PORT = 8765
 REPO = "avelino/mcp"
 FREQUENT_CALLS = 300
+START_NOTICE = 10       # seconds without an answer before `start` says what it is waiting for
+START_WAIT = 600        # the first start downloads a library; 198 s was measured on a slow line
+
+
+def addr():
+    """The `hub` entry in ~/.claude.json is the one place that says where the proxy listens."""
+    url = ((lib.read_json(CLAUDE_JSON).get("mcpServers") or {}).get("hub") or {}).get("url") or ""
+    m = re.match(r"http://(127\.0\.0\.1:\d+)/", url)
+    return m.group(1) if m else "127.0.0.1:%d" % DEFAULT_PORT
+
+
+def probe():
+    """-> ("proxy", health dict) | ("other", None): some other program has the port | ("free", None)"""
+    try:
+        with urllib.request.urlopen("http://%s/health" % addr(), timeout=2) as r:
+            d = json.loads(r.read().decode("utf-8", "replace"))
+            return ("proxy", d) if isinstance(d, dict) and "backends_configured" in d else ("other", None)
+    except (urllib.error.HTTPError, ValueError, http.client.HTTPException):
+        return "other", None
+    except OSError:
+        pass
+    host, port = addr().split(":")
+    try:      # nothing useful over HTTP: is anybody there at all?
+        socket.create_connection((host, int(port)), timeout=2).close()
+        return "other", None
+    except OSError:
+        return "free", None
 
 
 def running():
-    try:
-        with urllib.request.urlopen("http://%s/health" % ADDR, timeout=2) as r:
-            return r.status == 200
-    except Exception:   # noqa: BLE001
-        return False
+    return probe()[0] == "proxy"
+
+
+def behind():
+    return sorted((lib.read_json(SERVERS).get("mcpServers") or {}).keys())
 
 
 def status():
     cj = lib.read_json(CLAUDE_JSON)
-    return {"binary": BIN if os.path.exists(BIN) else None, "running": running(),
-            "servers": sorted((lib.read_json(SERVERS).get("mcpServers") or {}).keys()),
+    state, health = probe()
+    return {"binary": BIN if os.path.exists(BIN) else None, "running": state == "proxy", "address": addr(),
+            "port_taken_by_another_program": state == "other",
+            "needs_restart": state == "proxy" and health["backends_configured"] != len(behind()),
+            "servers": behind(),
             "hub_registered": "hub" in (cj.get("mcpServers") or {}),
             "direct": sorted(k for k in (cj.get("mcpServers") or {}) if k != "hub")}
 
@@ -152,19 +189,26 @@ def backup(path):
     return None
 
 
-def move(names, apply):
+def move(names, apply, port=None):
     cj = lib.read_json(CLAUDE_JSON)
     g = cj.get("mcpServers") or {}
     missing = [n for n in names if n not in g]
     if missing:
         raise SystemExit("not in ~/.claude.json global mcpServers: %s" % ", ".join(missing))
-    if not names:
+    if port and not (port.isdigit() and 1024 <= int(port) <= 65535):
+        raise SystemExit("--port must be a number from 1024 to 65535")
+    if not names and not port:
         raise SystemExit("name at least one server (see `plan`)")
-    print("will move behind the hub: %s" % ", ".join(names))
+    if names:
+        print("will move behind the hub: %s" % ", ".join(names))
+    if port:
+        print("the proxy will listen on 127.0.0.1:%s" % port)
     print("will write: %s, %s, %s" % (SERVERS, REMOVED, CLAUDE_JSON))
     if not apply:
         print("(dry run - add --apply)")
         return 0
+    where = "127.0.0.1:%s" % port if port else addr()
+    was_running = running()
     b = backup(CLAUDE_JSON)
     backup(SERVERS)
     servers = lib.read_json(SERVERS)
@@ -173,7 +217,7 @@ def move(names, apply):
         entry = g.pop(n)
         removed[n] = entry
         servers.setdefault("mcpServers", {})[n] = dict(entry, idle_timeout="adaptive")
-    g["hub"] = HUB_ENTRY
+    g["hub"] = {"type": "sse", "url": "http://%s/mcp/sse" % where}
     cj["mcpServers"] = g
     for pv in (cj.get("projects") or {}).values():      # a disabled-list entry for a moved server is now stale
         if pv.get("disabledMcpServers"):
@@ -183,7 +227,10 @@ def move(names, apply):
     lib.write_json(REMOVED, removed)
     with open(CLAUDE_JSON, "w", encoding="utf-8") as f:
         json.dump(cj, f, indent=2, ensure_ascii=False)
-    print("done. backup of ~/.claude.json: %s\nNext: `mcp_hub.py start`, then restart Claude Code." % b)
+    print("done. backup of ~/.claude.json: %s\nNext: `mcp_hub.py %s`, then restart Claude Code."
+          % (b, "restart" if was_running else "start"))
+    if port and os.path.exists(autostart_target()):
+        print("The login entry still names the old port: `mcp_hub.py autostart --apply` rewrites it.")
     return 0
 
 
@@ -215,8 +262,24 @@ def restore(names, apply):
 
 
 def start():
-    if running():
-        print("proxy already running on %s" % ADDR)
+    state, health = probe()
+    if state == "other":
+        print("port %s is used by another program. Pick a free one: "
+              "python .claude/scripts/mcp_hub.py move --port %d --apply, then start again"
+              % (addr().split(":")[1], int(addr().split(":")[1]) + 1))
+        return 1
+    if state == "proxy":
+        n, want = health["backends_configured"], len(behind())
+        if n != want and not proxy_pids():
+            print("another MCP proxy (not started from %s) answers on %s. Pick a free port: "
+                  "python .claude/scripts/mcp_hub.py move --port %d --apply, then start again"
+                  % (BIN, addr(), int(addr().split(":")[1]) + 1))
+            return 1
+        print("proxy already running on %s" % addr())
+        if n != want:
+            print("but it was started with %d server(s) and the list now has %d. It reads the list only at "
+                  "start: python .claude/scripts/mcp_hub.py restart" % (n, want))
+            return 1
         return 0
     if not os.path.exists(BIN):
         raise SystemExit("proxy binary missing: python .claude/scripts/mcp_hub.py install --apply")
@@ -226,13 +289,81 @@ def start():
         kwargs["creationflags"] = 0x00000008 | 0x08000000
     else:
         kwargs["start_new_session"] = True
-    subprocess.Popen([BIN, "serve", "--http", ADDR], **kwargs)
-    for _ in range(20):
+    proc = None
+    if not proxy_pids():      # on Windows a second copy does not fail: both end up on the same port
+        proc = subprocess.Popen([BIN, "serve", "--http", addr()], **kwargs)
+    began, notice = time.time(), START_NOTICE
+    while time.time() - began < START_WAIT:
         time.sleep(0.5)
         if running():
-            print("proxy started on %s (log: %s)" % (ADDR, LOGFILE))
+            print("proxy started on %s (log: %s)" % (addr(), LOGFILE))
             return 0
-    print("proxy did not answer on %s within 10 s; see %s" % (ADDR, LOGFILE))
+        waited = time.time() - began
+        if proc:
+            gone = proc.poll() is not None
+        else:      # started earlier by somebody else; listing processes is slow, so not on every round
+            gone = waited >= notice and not proxy_pids()
+        if gone:
+            print("the proxy stopped before it answered on %s%s; see %s"
+                  % (addr(), " (exit code %s)" % proc.returncode if proc else "", LOGFILE))
+            return 1
+        if waited >= notice:
+            print("the proxy is running but does not answer yet (%d s). On its first start it downloads a "
+                  "library (about 32 MB) to ~/.chrondb; waiting up to %d minutes. It keeps running if you "
+                  "stop this command." % (waited, START_WAIT // 60) if notice == START_NOTICE
+                  else "still waiting (%d s)" % waited, flush=True)
+            notice += 30
+    print("the proxy is still running but did not answer on %s within %d minutes. Look at the end of %s, "
+          "then `mcp_hub.py status`" % (addr(), START_WAIT // 60, LOGFILE))
+    return 1
+
+
+def proxy_pids():
+    """Processes started from OUR binary path; a proxy installed elsewhere is not ours to stop."""
+    if os.name == "nt":
+        cmd = ["powershell", "-NoProfile", "-Command",
+               "Get-CimInstance Win32_Process -Filter \"Name='%s'\" | ForEach-Object "
+               "{ \"$($_.ProcessId)|$($_.ExecutablePath)\" }" % os.path.basename(BIN)]
+    else:
+        cmd = ["ps", "-axo", "pid=,args="]
+    r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+                       creationflags=lib.NO_WINDOW)
+    pids = []
+    for line in (r.stdout or "").splitlines():
+        pid, _, path = line.strip().partition("|" if os.name == "nt" else " ")
+        ours = os.path.normcase(path) == os.path.normcase(BIN) if os.name == "nt" \
+            else path.strip().startswith(BIN + " serve")
+        if pid.isdigit() and ours:
+            pids.append(int(pid))
+    return pids
+
+
+def end_process(pid, force=False):
+    if os.name == "nt":      # /T: the servers it started go with it
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
+                       creationflags=lib.NO_WINDOW)
+        return
+    try:
+        os.kill(pid, signal.SIGKILL if force else signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+
+
+def stop():
+    pids = proxy_pids()
+    if not pids:
+        print("no proxy started from %s is running" % BIN)
+        return 0
+    for force in (False, True):      # v0.7.0 on Linux logs "shutting down" on SIGTERM and then never exits
+        for pid in pids:
+            end_process(pid, force)
+        for _ in range(20):
+            pids = proxy_pids()
+            if not pids:
+                print("proxy stopped")
+                return 0
+            time.sleep(0.5)
+    print("could not stop the proxy: process %s is still running" % ", ".join(map(str, pids)))
     return 1
 
 
@@ -249,19 +380,19 @@ def autostart_target():
 def autostart_body():
     osn = lib.os_name()
     if osn == "windows":
-        # hidden window; a second copy exits at once because the port is taken
+        # hidden window
         return ("' MCP hub: starts the proxy hidden at login.\r\n"
                 "Set sh = CreateObject(\"WScript.Shell\")\r\n"
-                "sh.Run \"cmd /c \"\"\"\"%s\"\" serve --http %s 2>> \"\"%s\"\"\"\"\", 0, False\r\n" % (BIN, ADDR, LOGFILE))
+                "sh.Run \"cmd /c \"\"\"\"%s\"\" serve --http %s 2>> \"\"%s\"\"\"\"\", 0, False\r\n" % (BIN, addr(), LOGFILE))
     if osn == "macos":
         return ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
                 "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n"
                 "<key>Label</key><string>local.mcp-hub</string>\n<key>ProgramArguments</key><array>"
                 "<string>%s</string><string>serve</string><string>--http</string><string>%s</string></array>\n"
                 "<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n"
-                "<key>StandardErrorPath</key><string>%s</string>\n</dict></plist>\n" % (BIN, ADDR, LOGFILE))
+                "<key>StandardErrorPath</key><string>%s</string>\n</dict></plist>\n" % (BIN, addr(), LOGFILE))
     return ("[Unit]\nDescription=MCP hub proxy\n\n[Service]\nExecStart=%s serve --http %s\nRestart=on-failure\n\n"
-            "[Install]\nWantedBy=default.target\n" % (BIN, ADDR))
+            "[Install]\nWantedBy=default.target\n" % (BIN, addr()))
 
 
 def autostart(remove, apply):
@@ -289,7 +420,7 @@ def autostart(remove, apply):
 def main(argv):
     cmd = argv[0] if argv else "status"
     apply = "--apply" in argv
-    names = [a for a in argv[1:] if not a.startswith("--") and a != lib.arg(argv, "--tag")]
+    names = [a for a in argv[1:] if not a.startswith("--") and a not in (lib.arg(argv, "--tag"), lib.arg(argv, "--port"))]
     if cmd == "status":
         print(json.dumps(status(), indent=2))
         return 0
@@ -298,11 +429,15 @@ def main(argv):
     if cmd == "install":
         return install(apply, lib.arg(argv, "--tag"))
     if cmd == "move":
-        return move(names, apply)
+        return move(names, apply, lib.arg(argv, "--port"))
     if cmd == "restore":
         return restore(names, apply)
     if cmd == "start":
         return start()
+    if cmd == "stop":
+        return stop()
+    if cmd == "restart":
+        return stop() or start()
     if cmd == "autostart":
         return autostart("--remove" in argv, apply)
     print(__doc__)

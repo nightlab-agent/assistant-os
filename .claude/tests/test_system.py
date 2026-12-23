@@ -5,7 +5,9 @@ CLAUDE_PROJECT_DIR set). Nothing in the real folder is touched, no network is us
   python .claude/tests/test_system.py            # all
   python .claude/tests/test_system.py -k guard   # by name
 """
+import ast
 import http.client
+import http.server
 import json
 import os
 import shutil
@@ -13,6 +15,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -119,7 +122,7 @@ class TestSetup(Base):
     def test_settings_are_project_scoped(self):
         s = json.loads(self.read(".claude", "settings.local.json"))
         cmds = [h["command"] for v in s["hooks"].values() for g in v for h in g["hooks"]]
-        self.assertEqual(len(cmds), 12)
+        self.assertEqual(len(cmds), 13)
         self.assertTrue(all("$CLAUDE_PROJECT_DIR" in c for c in cmds))
         self.assertEqual(s["env"]["PYTHONUTF8"], "1")
 
@@ -146,6 +149,46 @@ class TestSetup(Base):
         self.write("CLAUDE.md", self.read("CLAUDE.md") + "\n## My own section\nkeep me\n")
         self.run_script("setup.py", ["apply"])
         self.assertIn("keep me", self.read("CLAUDE.md"))
+
+    def test_detach_leaves_nothing_a_plain_push_could_reach(self):
+        template = os.path.join(self.tmp, "template.git")
+        clone = os.path.join(self.tmp, "detached")
+        env = dict(self.env(), CLAUDE_PROJECT_DIR=clone, GIT_TERMINAL_PROMPT="0")
+
+        def git(*args):
+            return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"] + list(args),
+                                  cwd=clone if os.path.isdir(clone) else self.tmp, env=env, capture_output=True)
+        git("init", "-q", "--bare", "-b", "main", template)
+        pristine_copy(REPO, clone)
+        for args in (("init", "-q", "-b", "main"), ("add", "-A"), ("commit", "-qm", "template"),
+                     ("remote", "add", "origin", template), ("push", "-qu", "origin", "main")):
+            self.assertEqual(git(*args).returncode, 0, args)
+        before = git("--git-dir", template, "rev-parse", "main").stdout
+        r = subprocess.run([PY, os.path.join(clone, ".claude", "scripts", "setup.py"), "init", "--detach"],
+                           cwd=clone, env=env, capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(git("remote").stdout.split(), [b"upstream"])
+        git("add", "-A")
+        self.assertEqual(git("commit", "-qm", "private notes").returncode, 0)
+        for args in (("push",), ("push", "upstream", "main"), ("push", "-u", "upstream", "HEAD:main")):
+            self.assertNotEqual(git(*args).returncode, 0, args)
+        self.assertEqual(git("--git-dir", template, "rev-parse", "main").stdout, before)
+        self.assertEqual(git("fetch", "upstream").returncode, 0)      # reading from it still works
+
+        # a folder detached by an older version: renamed, but still tracking and pushing
+        self.assertEqual(git("remote", "set-url", "--push", "upstream", template).returncode, 0)
+        self.assertEqual(git("branch", "--set-upstream-to=upstream/main").returncode, 0)
+        cfg = os.path.join(clone, ".claude", "installed.json")
+        with open(cfg, encoding="utf-8") as f:
+            data = json.load(f)
+        with open(cfg, "w", encoding="utf-8") as f:
+            json.dump(dict(data, upstream=template), f)
+        r = subprocess.run([PY, os.path.join(clone, ".claude", "scripts", "setup.py"), "apply"],
+                           cwd=clone, env=env, capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotEqual(git("push", "upstream", "HEAD:main").returncode, 0)
+        self.assertNotEqual(git("push").returncode, 0)
+        self.assertEqual(git("--git-dir", template, "rev-parse", "main").stdout, before)
 
     def test_doctor_is_green(self):
         r = self.run_script("doctor.py")
@@ -234,6 +277,34 @@ class TestSessionHooks(Base):
         self.assertEqual([r for r in rows if r["session"].startswith("0a1b2c3d")][-1]["memory"], "auto")
         r = self.run_script("auto_note.py", ["clear", "--session", sid])
         self.assertNotIn("[auto·0a1b2c3d]", self.read("memory", "Last-Session.md"))
+
+    def test_after_compaction_the_session_gets_its_own_records_back(self):
+        def add(sid, text, *ref):
+            r = self.run_script("work_log.py", ["add", "--summary", text] + list(ref),
+                                env=dict(self.env(), CLAUDE_CODE_SESSION_ID=sid))
+            self.assertEqual(r.returncode, 0, r.stdout)
+        sid = "c0c0c0c0-1111-2222-3333-444455556666"
+        self.write("private/diary.md", "mine\n")
+        add(sid, "Parser rewritten", "--ref", "memory/Threads.md", "--ref", "private/diary.md")
+        add("d1d1d1d1-1111-2222-3333-444455556666", "Work of another session")
+
+        def context(**payload):
+            return self.hook("session_context.py", ["compact"], payload)[0].get("additionalContext", "")
+        ctx = context(session_id=sid, source="compact")
+        self.assertIn("Parser rewritten (ref: memory/Threads.md)", ctx)
+        self.assertNotIn("diary", ctx)
+        self.assertNotIn("another session", ctx)
+        time.sleep(1.1)      # records are stamped to the second
+        for i in range(6):
+            add(sid, "Later step %d" % i)
+        ctx = context(session_id=sid, source="compact")
+        self.assertEqual(ctx.count("\n- "), 5)
+        self.assertNotIn("Parser", ctx)
+        self.assertEqual(context(session_id=sid, source="startup"), "")
+        self.assertEqual(context(session_id="eeeeeeee-1", source="compact"), "")
+        groups = json.loads(self.read(".claude", "settings.local.json"))["hooks"]["SessionStart"]
+        self.assertEqual([g["matcher"] for g in groups if any("compact" in h["command"] for h in g["hooks"])],
+                         ["compact"])
 
     def test_hook_never_crashes_on_garbage_input(self):
         r = subprocess.run([PY, self.path(".claude", "scripts", "hook.py"), "start"], cwd=self.root,
@@ -326,7 +397,7 @@ class TestRecallAndLessons(Base):
     def test_lesson_with_secret_is_not_injected_with_body(self):
         self.write("memory/lessons/vendor-portal-login.md",
                    "---\nname: vendor-portal-login\ndescription: how to log in to the vendor portal dashboard\n---\n"
-                   "Vendor portal dashboard login. password: hunter2hunter2hunter2\n")
+                   "Vendor portal dashboard login. " "password" ": hunter2hunter2hunter2\n")
         out, _ = self.hook("recall.py", [], {"session_id": "77777777", "prompt": "log in to the vendor portal dashboard"})
         ctx = out.get("additionalContext", "")
         self.assertIn("vendor-portal-login", ctx)
@@ -403,6 +474,33 @@ class TestGuards(Base):
         self.assertTrue(any(r["lesson"] == "heredoc-escape-corruption" and r["verdict"] == "recurred" for r in fb))
         # reading with a heredoc is fine
         self.assertEqual(self.decide("python - <<'EOF'\nprint(open('x').read().replace('\\n',' '))\nEOF"), {})
+
+    def test_heredoc_guard_looks_only_at_what_python_runs(self):
+        write = "open('x', 'w').write(s)\n"
+        allowed = {
+            "raw string": "python - <<'EOF'\ns = r'a\\nb'\n" + write + "EOF",
+            "raw f-string": "python - <<'EOF'\ns = rf'a\\d{1}'\n" + write + "EOF",
+            "escape in a later command": "python - <<'EOF'\ns = 1\n" + write + "EOF\nprintf 'a\\n'",
+            "file written by cat": "cat > p.py <<'EOF'\ns = 'a\\n'\n" + write + "EOF\npython p.py",
+            "python only in a path": "cat > lib/python3/p.py <<'EOF'\ns = 'a\\n'\n" + write + "EOF",
+            "text for another program": "python x.py --note \"$(cat <<'EOF'\ns = 'a\\n'\n" + write + "EOF\n)\"",
+            "escape in a comment": "python - <<'EOF'\ns = 1  # not \\n here\n" + write + "EOF",
+        }
+        denied = {
+            "plain string": "python - <<'EOF'\ns = 'a\\n'\n" + write + "EOF",
+            "f-string": "python3 - <<'EOF'\ns = f'a\\n{1}'\n" + write + "EOF",
+            "r'..' inside a plain string": "python - <<'EOF'\ns = \"\"\"x r'a\\n' y\"\"\"\n" + write + "EOF",
+            "unquoted tag": "python - <<EOF\ns = r'a\\nb'\n" + write + "EOF",
+            "code that cannot be parsed": "python - <<'EOF'\ns = 'a\\n\n" + write + "EOF",
+            "piped into python": "cat <<'EOF' | python -\ns = 'a\\n'\n" + write + "EOF",
+            "second heredoc": "cat > a <<'A'\nx\nA\npython - <<'B'\ns = 'a\\n'\n" + write + "B",
+            "quoted path": "\"/opt/my tools/python3.12\" - \"a|b\" <<'EOF'\ns = 'a\\n'\n" + write + "EOF",
+            "continued line": "python - \\\n  <<'EOF'\ns = 'a\\n'\n" + write + "EOF",
+        }
+        for name, cmd in allowed.items():
+            self.assertEqual(self.decide(cmd), {}, name)
+        for name, cmd in denied.items():
+            self.assertEqual(self.decide(cmd).get("permissionDecision"), "deny", name)
 
     def test_commit_with_staged_secret_is_denied(self):
         self.write("notes/cfg.md", "api_key = 'sk-" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4" + "'\n")
@@ -502,7 +600,7 @@ class TestWorkAndArchive(Base):
         self.assertEqual(r.returncode, 1)
         r = self.run_script("work_log.py", ["add", "--summary", "x", "--ref", "../outside.md"])
         self.assertEqual(r.returncode, 1)
-        r = self.run_script("work_log.py", ["add", "--summary", "token: abcdefgh12345678", "--ref", "memory/Core.md"])
+        r = self.run_script("work_log.py", ["add", "--summary", "token" + ": abcdefgh12345678", "--ref", "memory/Core.md"])
         self.assertEqual(r.returncode, 1)
         r = self.run_script("work_log.py", ["add", "--summary", "Shipped it", "--ref", "memory/Core.md"])
         self.assertEqual(r.returncode, 0)
@@ -646,6 +744,69 @@ class TestUpdate(Base):
             self.assertEqual(self.read(".claude", "VERSION").strip(), f.read().strip())
         self.assertEqual(self.read("memory", "Core.md"), "MY CORE\n")
 
+    def test_rollback_keeps_a_guard_written_after_the_update(self):
+        src = self.make_source("9.9.8")
+        self.without_tests(src)
+        r = self.run_script("update.py", ["apply", "--from", src])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        g = json.loads(self.read(".claude", "guards.json"))
+        g["guards"].append({"id": "written-later", "event": "pre", "pattern": "qqq", "action": "ask", "message": "m"})
+        self.write(".claude/guards.json", json.dumps(g))
+        self.assertEqual(self.run_script("update.py", ["rollback"]).returncode, 0)
+        ids = [x["id"] for x in json.loads(self.read(".claude", "guards.json"))["guards"]]
+        self.assertIn("written-later", ids)
+        self.assertNotIn("brand-new-guard", ids)
+
+    def test_update_killed_half_way_can_be_rolled_back(self):
+        """The copy fails after a few files, as when the disk is full or the terminal is closed."""
+        src = self.make_source("9.9.7")
+        self.without_tests(src)
+        old = {rel: self.read(*rel.split("/")) for rel in (".claude/VERSION", ".claude/scripts/work_log.py", "CHANGELOG.md")}
+        kill = ("import os, shutil, sys\n"
+                "sys.path.insert(0, os.path.join(%r, '.claude', 'scripts'))\n"
+                "import update\n"
+                "real, n = shutil.copy2, [0]\n"
+                "def copy2(a, b, **k):\n"
+                "    if os.path.basename(b) == 'work_log.py' and '.state' not in b:\n"
+                "        real(a, b)\n"
+                "        os._exit(9)\n"
+                "    return real(a, b, **k)\n"
+                "shutil.copy2 = copy2\n"
+                "update.apply(%r)\n" % (self.root, src))
+        r = subprocess.run([PY, "-c", kill], cwd=self.root, env=self.env(), capture_output=True)
+        self.assertEqual(r.returncode, 9, r.stderr)
+        self.assertIn("# upstream change", self.read(".claude", "scripts", "work_log.py"))
+        r = self.run_script("update.py", ["rollback"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for rel, text in old.items():
+            self.assertEqual(self.read(*rel.split("/")), text, rel)
+
+    def test_an_edited_system_skill_is_kept_aside(self):
+        self.write(".claude/skills/doctor/SKILL.md", self.read(".claude", "skills", "doctor", "SKILL.md") + "\nMY STEP\n")
+        self.assertEqual(self.run_script("setup.py", ["apply"]).returncode, 0)
+        self.assertNotIn("MY STEP", self.read(".claude", "skills", "doctor", "SKILL.md"))
+        kept = [d for d in os.listdir(self.path(".claude", ".state")) if d.startswith("skills-")]
+        self.assertEqual(len(kept), 1)
+        self.assertIn("MY STEP", self.read(".claude", ".state", kept[0], "doctor", "SKILL.md"))
+        time.sleep(1.1)
+        self.assertEqual(self.run_script("setup.py", ["apply"]).returncode, 0)     # nothing edited: nothing kept
+        self.assertEqual(len([d for d in os.listdir(self.path(".claude", ".state")) if d.startswith("skills-")]), 1)
+
+    def test_applying_the_same_version_leaves_the_real_backup_last(self):
+        before = os.listdir(self.path(".claude", ".state"))
+        clean = os.path.join(self.tmp, "same")
+        pristine_copy(REPO, clean)
+        r = self.run_script("update.py", ["apply", "--from", clean])
+        self.assertIn(b"already up to date", r.stdout)
+        self.assertEqual([d for d in os.listdir(self.path(".claude", ".state")) if d.startswith("backup-")],
+                         [d for d in before if d.startswith("backup-")])
+
+    @staticmethod
+    def without_tests(src):
+        """The suite run inside an update is covered by the first test; skip its two minutes here."""
+        with open(os.path.join(src, ".claude", "tests", "test_system.py"), "w") as f:
+            f.write("")
+
     def test_brief_uses_cache_only(self):
         self.write(".claude/.state/update-check.json", json.dumps({"ts": time.time(), "newer": True,
                                                                     "remote": "99.0.0", "local": "0.1.0"}))
@@ -721,6 +882,48 @@ class TestRepositoryHygiene(unittest.TestCase):
                         bad.append("%s: %s" % (os.path.relpath(os.path.join(base, f), REPO), w))
         self.assertEqual(bad, [])
 
+    def test_no_shipped_file_looks_like_a_secret(self):
+        """`sync` holds such a file back, so after an update the other machine would never get it."""
+        sys.path.insert(0, os.path.join(REPO, ".claude", "scripts"))
+        import lib
+        bad = []
+        for base, dirs, files in os.walk(REPO):
+            dirs[:] = [d for d in dirs if d not in (".git", ".state", "__pycache__", "private")]
+            for f in files:
+                with open(os.path.join(base, f), encoding="utf-8", errors="replace") as fh:
+                    if lib.has_secret(fh.read()):
+                        bad.append(os.path.relpath(os.path.join(base, f), REPO))
+        self.assertEqual(bad, [])
+
+    @staticmethod
+    def calls_without_window_flag(name, source):
+        """["file:function"] of subprocess calls that would open a console window on Windows: a hook
+        or background job has no console of its own, so every such call flashes one on the screen."""
+        found = []
+
+        def walk(node, function):
+            for child in ast.iter_child_nodes(node):
+                f = child.func if isinstance(child, ast.Call) else None
+                if (isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "subprocess"
+                        and f.attr in ("run", "Popen", "call", "check_call", "check_output")
+                        and not {"creationflags", None} & {k.arg for k in child.keywords}):     # None: **kwargs
+                    found.append("%s:%s" % (name, function))
+                walk(child, child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else function)
+        walk(ast.parse(source), "<module>")
+        return found
+
+    def test_no_subprocess_opens_a_console_window(self):
+        self.assertEqual(self.calls_without_window_flag("x.py", "import subprocess\n"
+                                                        "def bad():\n    subprocess.run(['a'])\n"
+                                                        "def good(**kw):\n    subprocess.run(['a'], creationflags=1)\n"
+                                                        "    subprocess.Popen(['a'], **kw)\n"), ["x.py:bad"])
+        scripts, bad = os.path.join(REPO, ".claude", "scripts"), []
+        for f in sorted(os.listdir(scripts)):
+            if f.endswith(".py"):
+                with open(os.path.join(scripts, f), encoding="utf-8") as fh:
+                    bad += self.calls_without_window_flag(f, fh.read())
+        self.assertEqual(bad, [], "pass creationflags=lib.NO_WINDOW")
+
     def test_fresh_clone_state(self):
         with open(os.path.join(REPO, ".claude", "templates", "CLAUDE.bootstrap.md"), encoding="utf-8") as f:
             boot = f.read()
@@ -766,6 +969,395 @@ class TestOnboarding(Base):
         out, _ = self.hook("hook.py", ["start"])
         self.assertIn("Identity: Mentor", out["additionalContext"])
         self.run_script("onboarding.py", ["set", "assistant_name=Ada"])
+
+    def test_renaming_reaches_claude_md_and_core_but_not_edited_lines(self):
+        self.write("CLAUDE.md", self.read("CLAUDE.md").replace("- Speak **English** with Sam",
+                                                               "- Speak **English** with Sam, slowly")
+                   + "\n## Mine\nAda is also the name of Sam's cat.\n")
+        r = self.run_script("onboarding.py", ["set", "assistant_name=Mentor", "user_name=Dee", "language=German"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        md, core = self.read("CLAUDE.md"), self.read("memory", "Core.md")
+        self.assertIn("# Mentor — second brain for Dee", md)
+        self.assertIn("You are Mentor: Dee's AI partner", md)
+        self.assertIn("- Speak **English** with Sam, slowly", md)         # the user's own wording stays
+        self.assertIn("Ada is also the name of Sam's cat.", md)
+        self.assertEqual(md.count("Ada"), 1)
+        self.assertIn("I am Mentor: Dee's thinking partner", core)
+        self.assertIn("I speak German", core)
+        self.assertNotIn("Ada", core)
+        self.run_script("onboarding.py", ["set", "assistant_name=Ada", "user_name=Sam", "language=English"])
+        self.assertIn("# Ada — second brain for Sam", self.read("CLAUDE.md"))
+
+
+class TestSync(Base):
+    """Two clones of one private repository stand for two machines."""
+    modules = "sync,daily-log"
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.bare = os.path.join(cls.tmp, "private.git")
+        cls.git(cls.tmp, "init", "-q", "--bare", "-b", "main", cls.bare)
+        cls.git(cls.root, "checkout", "-q", "-b", "main")
+        cls.git(cls.root, "remote", "add", "origin", cls.bare)
+
+    @classmethod
+    def git(cls, cwd, *args):
+        r = subprocess.run(["git"] + list(args), cwd=cwd, env=cls.env(), capture_output=True, encoding="utf-8")
+        return r.returncode, (r.stdout + r.stderr).strip()
+
+    def sync(self, root, what="commit"):
+        """-> what the next session start would show about sync."""
+        r = subprocess.run([PY, os.path.join(root, ".claude", "scripts", "git_sync.py"), what], cwd=root,
+                           env=dict(self.env(), CLAUDE_PROJECT_DIR=root), capture_output=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        path = os.path.join(root, ".claude", ".state", "health.json")
+        if not os.path.exists(path):
+            return ""
+        with open(path, encoding="utf-8") as f:
+            return "\n".join(e["message"] for e in json.load(f) if e["source"].startswith("gitsync"))
+
+    def pair(self):
+        """-> (a, b, note): two up-to-date folders holding the same new note."""
+        note = "notes/%s.md" % self._testMethodName
+        self.write(note, "one\ntwo\nthree\n")
+        self.sync(self.root, "pull")
+        self.assertEqual(self.sync(self.root), "")
+        b = os.path.join(self.tmp, self._testMethodName)
+        self.assertEqual(self.git(self.tmp, "clone", "-q", self.bare, b)[0], 0)
+        for k, v in (("user.email", "b@example.invalid"), ("user.name", "b")):
+            self.git(b, "config", k, v)
+        return self.root, b, note
+
+    @staticmethod
+    def put(root, rel, text):
+        with open(os.path.join(root, rel), "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+
+    @staticmethod
+    def get(root, rel):
+        with open(os.path.join(root, rel), encoding="utf-8") as f:
+            return f.read()
+
+    def remote_head(self):
+        return self.git(self.tmp, "--git-dir", self.bare, "rev-parse", "main")[1]
+
+    def test_first_session_end_reaches_a_new_private_remote(self):
+        _, b, note = self.pair()          # nobody ran `git push -u`
+        self.assertEqual(self.get(b, note), "one\ntwo\nthree\n")
+
+    def test_without_a_private_remote_nothing_is_pushed_and_the_user_is_told(self):
+        _, lone, _ = self.pair()
+        cfg = os.path.join(lone, ".claude", "installed.json")
+        with open(cfg, encoding="utf-8") as f:
+            data = json.load(f)
+        with open(cfg, "w", encoding="utf-8") as f:       # the remote it follows IS the template
+            json.dump(dict(data, upstream=self.bare), f)
+        before = self.remote_head()
+        self.assertIn("git remote add origin", self.sync(lone))
+        self.git(lone, "remote", "remove", "origin")
+        self.assertIn("git remote add origin", self.sync(lone))
+        self.assertEqual(self.remote_head(), before)
+
+    def test_same_line_changed_on_both_machines(self):
+        a, b, note = self.pair()
+        self.put(a, note, "one\ntwo A\nthree\n")
+        self.assertEqual(self.sync(a), "")
+        self.put(b, note, "one\ntwo B\nthree\n")
+        self.assertIn(note, self.sync(b))                 # names the file, not git's "Rebasing (1/1)"
+        self.assertEqual(self.get(b, note), "one\ntwo B\nthree\n")
+        self.assertIn("two A", self.git(a, "show", "origin/main:" + note)[1])
+
+    def test_edit_of_a_killed_session_does_not_become_conflict_markers(self):
+        a, b, note = self.pair()
+        self.put(b, "notes/other-b.md", "b\n")
+        self.git(b, "add", "-A")
+        self.git(b, "commit", "-qm", "local commit that was never pushed")
+        self.put(b, note, "one\ntwo B\nthree\n")          # the session died before this was committed
+        self.put(a, note, "one\ntwo A\nthree\n")
+        self.assertEqual(self.sync(a), "")
+        self.assertIn(note, self.sync(b, "pull"))
+        self.assertEqual(self.get(b, note), "one\ntwo B\nthree\n")
+        self.assertEqual(self.git(b, "stash", "list")[1], "")
+        self.assertIn(note, self.sync(b))
+        self.git(b, "fetch", "-q")
+        self.assertNotIn("<<<<<<<", self.git(b, "show", "origin/main:" + note)[1])
+
+    def test_unfinished_merge_is_neither_committed_nor_thrown_away(self):
+        a, b, note = self.pair()
+        self.put(a, note, "one\ntwo A\nthree\n")
+        self.assertEqual(self.sync(a), "")
+        self.put(b, note, "one\ntwo B\nthree\n")
+        self.git(b, "commit", "-qam", "b")
+        self.assertNotEqual(self.git(b, "pull", "--rebase")[0], 0)      # by hand, stopped half way
+        head = self.git(b, "rev-parse", "HEAD")
+        for what in ("commit", "pull"):
+            self.assertIn("not finished", self.sync(b, what))
+        self.assertEqual(self.git(b, "rev-parse", "HEAD"), head)
+        self.assertTrue(os.path.isdir(os.path.join(b, ".git", "rebase-merge")))
+
+    def test_file_held_back_for_a_secret_does_not_block_the_rest(self):
+        a, b, note = self.pair()
+        held = "one\ntwo\nthree\n" + "password" + ": abcdefgh1234\n"
+        self.put(b, note, held)
+        self.put(b, "notes/fresh-b.md", "new on b\n")
+        self.put(a, "notes/fresh-a.md", "new on a\n")
+        self.assertEqual(self.sync(a), "")
+        health = self.sync(b)
+        self.assertIn("contains secret", health)
+        self.assertNotIn("push", health)
+        self.assertEqual(self.get(b, note), held)
+        self.assertEqual(self.get(b, "notes/fresh-a.md"), "new on a\n")
+        self.assertEqual(self.sync(a, "pull"), "")
+        self.assertEqual(self.get(a, "notes/fresh-b.md"), "new on b\n")
+
+
+class TestSecretFormats(Base):
+    """The commit guard, sync, the work log and workers all ask lib.has_secret."""
+
+    def has(self, *texts):
+        code = "import json, sys; import lib; print(json.dumps([lib.has_secret(t) for t in json.load(sys.stdin)]))"
+        r = subprocess.run([PY, "-c", code], cwd=self.path(".claude", "scripts"), env=self.env(),
+                           input=json.dumps(texts).encode(), capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_common_token_formats(self):
+        body = "a1B2" * 10       # joined here, so this file holds nothing that looks like a token
+        heads = ("sk_" + "live_", "hf" + "_", "npm" + "_", "gsk" + "_", "xai" + "-", "r8" + "_", "dckr_" + "pat_",
+                 "sbp" + "_", "ya29" + ".", "nvapi" + "-", "Authorization: Bea" + "rer ", "Account" + "Key=")
+        for head, found in zip(heads, self.has(*[h + body for h in heads])):
+            self.assertTrue(found, head)
+
+    def test_ordinary_text_is_not_a_secret(self):
+        texts = ("the bearer of this letter", "npm_config_cache is set", '"Bearer " + token_from_env',
+                 "run npm install, then hf_hub_download", "the sk_test_ prefix marks a test key")
+        self.assertEqual(self.has(*texts), [False] * len(texts))
+
+
+class TestSyncedLogs(Base):
+    modules = "sync,daily-log"
+
+    def test_daily_log_file_belongs_to_one_machine(self):
+        self.write("t.jsonl", json.dumps({"type": "user", "timestamp": "2026-01-02T08:00:00Z",
+                                          "message": {"role": "user", "content": "hello log"}}) + "\n")
+        r = self.run_script("daily_log.py", [self.path("t.jsonl")])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(os.listdir(self.path("log", "daily")),
+                         ["%s-%s.md" % (time.strftime("%Y-%m-%d"), self.machine())])
+
+
+    def test_doctor_does_not_warn_on_a_passing_line(self):
+        rows = json.loads(self.run_script("doctor.py", ["--json"]).stdout.decode("utf-8"))
+        row = [r for r in rows if r["check"] == "sync remote is private"][0]
+        self.assertEqual((row["status"], row["detail"]), ("ok", ""))
+
+    def test_clone_on_a_second_machine_says_it_has_no_hooks(self):
+        """settings.local.json is git-ignored: a clone of the private repo has everything but the hooks."""
+        self.assertIn("machine.py setup", self.read("CLAUDE.md"))
+        os.remove(self.path(".claude", "settings.local.json"))
+        st = json.loads(self.run_script("setup.py", ["status"]).stdout.decode("utf-8"))
+        self.assertEqual((st["installed"], st["hooks_on_this_machine"]), (True, False))
+        self.assertEqual(self.run_script("machine.py", ["setup"]).returncode, 0)
+        st = json.loads(self.run_script("setup.py", ["status"]).stdout.decode("utf-8"))
+        self.assertTrue(st["hooks_on_this_machine"])
+
+
+class TestWorkers(Base):
+    modules = "workers"
+
+    def worker(self, *args):
+        # no CLI on PATH, no desktop app: what a new user has
+        env = dict(self.env(), PATH=os.path.join(self.tmp, "empty"), APPDATA=self.tmp, HOME=self.tmp,
+                   USERPROFILE=self.tmp)
+        r = self.run_script("worker_task.py", args, env=env)
+        out = (r.stdout + r.stderr).decode("utf-8", "replace")
+        self.assertNotIn("Traceback", out)
+        return out
+
+    def test_each_missing_piece_is_named(self):
+        run = ("run", "--task", "t", "--prompt", "count the lines")
+        out = self.worker(*run)
+        self.assertIn("opencode.ai", out)
+        self.assertIn("no api.url", out)
+        key = os.path.join(self.tmp, "my-key")
+        self.write(".claude/workers.json", json.dumps({"api": {"url": "http://127.0.0.1:9", "key_file": key,
+                                                               "models": {"default": "m"}}}))
+        for args in (("check",), run, run + ("--backend", "api")):
+            self.assertIn("key file not found: " + key, self.worker(*args))
+        open(key, "w").close()
+        self.assertIn("key file is empty", self.worker("check"))
+        self.write(".claude/workers.json", "{ broken")
+        self.assertIn("not valid JSON", self.worker("check"))
+        self.assertIn("cannot read --file notes/nope.txt", self.worker(*run, "--file", "notes/nope.txt"))
+
+
+class TestMcpHub(Base):
+    """Everything here runs with a home folder of its own; no proxy binary, no download."""
+    modules = "mcp-hub"
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(dir=self.tmp)
+        self.put(".claude.json", {"mcpServers": {"one": {"command": "x"}, "two": {"command": "y"}}, "keep": 1})
+
+    def put(self, rel, data):
+        with open(os.path.join(self.home, rel), "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+    def get(self, *rel):
+        with open(os.path.join(self.home, *rel), encoding="utf-8") as f:
+            return json.load(f)
+
+    def hub(self, *args):
+        env = dict(self.env(), HOME=self.home, USERPROFILE=self.home, APPDATA=self.home)
+        r = self.run_script("mcp_hub.py", args, env=env)
+        return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
+
+    def serve(self, body):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return str(srv.server_address[1])
+
+    def test_move_on_another_port_and_restore(self):
+        rc, out = self.hub("move", "one", "--port", "18999", "--apply")
+        self.assertEqual(rc, 0, out)
+        cj = self.get(".claude.json")
+        self.assertEqual(cj["mcpServers"]["hub"]["url"], "http://127.0.0.1:18999/mcp/sse")
+        self.assertNotIn("one", cj["mcpServers"])
+        self.assertIn("one", self.get(".config", "mcp", "servers.json")["mcpServers"])
+        self.assertEqual(self.hub("move", "two", "--apply")[0], 0)       # a later move keeps the port
+        self.assertIn(":18999/", self.get(".claude.json")["mcpServers"]["hub"]["url"])
+        self.assertEqual(self.hub("restore", "--apply")[0], 0)
+        self.assertEqual(self.get(".claude.json"),
+                         {"mcpServers": {"one": {"command": "x"}, "two": {"command": "y"}}, "keep": 1})
+
+    def test_port_used_by_another_program_is_not_taken_for_the_proxy(self):
+        port = self.serve(b"<html>I am a media server</html>")
+        self.assertEqual(self.hub("move", "one", "--port", port, "--apply")[0], 0)
+        self.assertFalse(json.loads(self.hub("status")[1])["running"])
+        rc, out = self.hub("start")
+        self.assertEqual(rc, 1)
+        self.assertIn("used by another program", out)
+        self.assertIn("--port", out)
+
+    def start_with_fake_clock(self, answers_after, alive=True, ours=True):
+        """`start` with a stand-in proxy process that answers after so many (pretended) seconds."""
+        code = """if 1:
+            import subprocess, sys, time
+            sys.path.insert(0, sys.argv[1])
+            import mcp_hub
+            after, alive, ours = float(sys.argv[2]), sys.argv[3] == "True", sys.argv[4] == "True"
+            class Clock:
+                now = 0.0
+                strftime = staticmethod(time.strftime)
+                def time(self): return self.now
+                def sleep(self, s): self.now += s
+            class Child:
+                returncode = None if alive else 3
+                def __init__(self, *a, **k): print("CHILD STARTED")
+                def poll(self): return self.returncode
+            clock = mcp_hub.time = Clock()
+            mcp_hub.subprocess = type("S", (), dict(Popen=Child, DEVNULL=subprocess.DEVNULL))
+            mcp_hub.BIN = sys.executable
+            mcp_hub.LOGFILE = sys.argv[5]
+            mcp_hub.proxy_pids = lambda: [] if ours else [1] if alive else ([1] if clock.now < 1 else [])
+            mcp_hub.probe = lambda: ("proxy", {"backends_configured": 0}) if clock.now >= after else ("free", None)
+            sys.exit(mcp_hub.start())
+        """
+        r = subprocess.run([PY, "-c", code, self.path(".claude", "scripts"), str(answers_after), str(alive),
+                            str(ours), os.path.join(self.home, "serve.log")], cwd=self.root,
+                           env=dict(self.env(), HOME=self.home, USERPROFILE=self.home), capture_output=True, timeout=60)
+        self.assertEqual(r.stderr, b"")
+        return r.returncode, r.stdout.decode("utf-8", "replace")
+
+    def test_first_start_waits_for_the_library_download(self):
+        rc, out = self.start_with_fake_clock(198)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("downloads a library", out)
+        self.assertIn("proxy started", out)
+        rc, out = self.start_with_fake_clock(198, ours=False)      # `start` again while the first one still loads
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("CHILD STARTED", out)
+        rc, out = self.start_with_fake_clock(2)                    # the normal case stays quiet
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("downloads", out)
+
+    def test_start_reports_a_proxy_that_stopped_or_never_answers(self):
+        for ours in (True, False):
+            rc, out = self.start_with_fake_clock(10 ** 6, alive=False, ours=ours)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("stopped before it answered", out)
+        rc, out = self.start_with_fake_clock(10 ** 6)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("still running", out)
+
+    def test_stop_does_not_claim_a_proxy_that_is_still_there(self):
+        code = """if 1:
+            import os, subprocess, sys
+            sys.path.insert(0, sys.argv[1])
+            import mcp_hub
+            attempts = []
+            def end(*a, **k): attempts.append(1)
+            mcp_hub.time = type("T", (), dict(sleep=staticmethod(lambda s: None)))
+            mcp_hub.os.kill = end
+            mcp_hub.subprocess = type("S", (), dict(run=staticmethod(end)))
+            mcp_hub.start = lambda: print("START") or 0
+            mcp_hub.proxy_pids = lambda: [7] if len(attempts) < int(sys.argv[2]) else []
+            sys.exit(mcp_hub.main([sys.argv[3]]))
+        """
+        for needed, cmd, want, text in ((2, "stop", 0, "proxy stopped"), (99, "stop", 1, "still running"),
+                                        (99, "restart", 1, "still running"), (2, "restart", 0, "START")):
+            r = subprocess.run([PY, "-c", code, self.path(".claude", "scripts"), str(needed), cmd], cwd=self.root,
+                               env=dict(self.env(), HOME=self.home, USERPROFILE=self.home),
+                               capture_output=True, timeout=60)
+            out = (r.stdout + r.stderr).decode("utf-8", "replace")
+            self.assertEqual(r.returncode, want, out)
+            self.assertIn(text, out)
+            self.assertEqual("START" in out, text == "START", out)
+
+    def test_every_place_it_touches_is_listed_for_the_user(self):
+        for f in (".claude/scripts/mcp_hub.py", ".claude/modules.json", "README.md", "README.tr.md",
+                  ".claude/modules/mcp-hub/skills/mcp-hub/SKILL.md"):
+            with open(os.path.join(REPO, f), encoding="utf-8") as fh:
+                text = fh.read()
+            for place in ("~/.claude.json", "~/.config/mcp", "~/.mcp-proxy", "~/.chrondb"):
+                self.assertIn(place, text, f)
+
+    def test_doctor_wants_a_running_proxy_only_when_a_server_is_behind_it(self):
+        env = dict(self.env(), HOME=self.home, USERPROFILE=self.home, APPDATA=self.home)
+
+        def line():
+            r = self.run_script("doctor.py", ["--json"], env=env)
+            return next(c for c in json.loads(r.stdout.decode("utf-8")) if c["check"] == "mcp hub running")
+        with socket.socket() as s:      # a port nobody listens on
+            s.bind(("127.0.0.1", 0))
+            port = str(s.getsockname()[1])
+        self.assertEqual(self.hub("move", "one", "--port", port, "--apply")[0], 0)
+        self.assertEqual(line()["status"], "warn")
+        self.assertEqual(self.hub("restore", "--apply")[0], 0)
+        self.assertEqual(line(), {"check": "mcp hub running", "status": "ok",
+                                  "detail": "not needed: no server is behind the hub"})
+
+    def test_server_moved_while_the_proxy_runs_asks_for_a_restart(self):
+        port = self.serve(b'{"status": "ok", "backends_configured": 1}')
+        self.assertEqual(self.hub("move", "one", "--port", port, "--apply")[0], 0)
+        self.assertEqual(self.hub("start")[0], 0)
+        out = self.hub("move", "two", "--apply")[1]
+        self.assertIn("restart", out)
+        rc, out = self.hub("start")
+        self.assertEqual(rc, 1)
+        self.assertIn("another MCP proxy", out)       # nothing runs from this home, so it is not ours
+        self.assertTrue(json.loads(self.hub("status")[1])["needs_restart"])
 
 
 class TestNumberedLayout(Base):

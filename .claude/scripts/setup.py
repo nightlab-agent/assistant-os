@@ -13,8 +13,8 @@ What `init` does NOT do: it never touches ~/.claude, global settings or other pr
 to .claude/settings.local.json, which Claude Code loads only when opened in this folder.
 The `mcp-hub` module is the one exception and says so before it acts (see its skill).
 
---detach renames the git remote `origin` to `upstream`, so your private notes cannot be pushed
-to the public template by accident. Add your own private remote as `origin` afterwards.
+--detach renames the git remote `origin` to `upstream` and disables pushing to it, so your private
+notes cannot be pushed to the public template by accident. Add your own private remote as `origin` afterwards.
 """
 import json
 import os
@@ -34,7 +34,8 @@ SKILLS_DIR = os.path.join(lib.CLAUDE_DIR, "skills")
 HOOKS_FILE = os.path.join(lib.CLAUDE_DIR, "hooks.json")
 VERSION_FILE = os.path.join(lib.CLAUDE_DIR, "VERSION")
 CLAUDE_MD = os.path.join(lib.ROOT, "CLAUDE.md")
-GITIGNORE_LINES = [".claude/settings.local.json", ".claude/.state/", "__pycache__/", "*.pyc", "private/"]
+PUSH_DISABLED = "push-disabled--this-is-the-public-template"
+GITIGNORE_LINES =[".claude/settings.local.json", ".claude/.state/", "__pycache__/", "*.pyc", "private/"]
 
 
 def registry():
@@ -65,7 +66,10 @@ def status():
                      "skills": v.get("skills") or [],
                      "missing_tools": [t for t in v.get("requires_tools") or [] if not tools.get(t)],
                      "touches_outside_folder": v.get("touches_outside_folder")})
-    return {"installed": bool(cfg), "version": version(), "installed_version": cfg.get("version"),
+    hooks = os.path.exists(os.path.join(lib.CLAUDE_DIR, "settings.local.json"))
+    return {"installed": bool(cfg),
+            # false with installed=true: a clone of the user's own repo on another machine (hooks are not in git)
+            "hooks_on_this_machine": hooks, "version": version(), "installed_version": cfg.get("version"),
             "folder": lib.ROOT, "assistant": cfg.get("assistant_name"), "user": cfg.get("user_name"),
             "language": cfg.get("language"), "modules": mods}
 
@@ -113,6 +117,23 @@ def write_claude_md(cfg, force=False):
         lib.write_text(CLAUDE_MD, new)
 
 
+def rename_identity(old, new):
+    """The names and the language are written into CLAUDE.md and Core.md once, at install. When they
+    change, only the lines that still read exactly as the template wrote them are rewritten; a line
+    the user edited stays as it is."""
+    for tmpl, path in ((os.path.join(TEMPLATES, "CLAUDE.md.tmpl"), CLAUDE_MD),
+                       (os.path.join(TEMPLATES, "root", "memory", "Core.md"),
+                        os.path.join(lib.MEMORY_DIR, "Core.md"))):
+        text = lib.read_text(path, "")
+        swap = {}
+        for line in lib.read_text(tmpl, "").splitlines():
+            if "{{" in line and "{{DATE}}" not in line:
+                swap[render(line, old)] = render(line, new)
+        lines = [swap.get(l, l) for l in text.split("\n")]
+        if "\n".join(lines) != text:
+            lib.write_text(path, "\n".join(lines))
+
+
 def module_block(cfg):
     reg = registry()
     lines = []
@@ -148,25 +169,51 @@ def sync_skills(cfg):
         for sk in reg[m].get("skills") or []:
             want[sk] = os.path.join(MODULES_DIR, m, "skills", sk)
     ours = set(cfg.get("skills_installed") or [])
+    keep = os.path.join(lib.STATE_DIR, "skills-" + time.strftime("%Y%m%d-%H%M%S"))
+
+    def replace(sk, new):
+        """The user may have edited our copy: whatever differs is kept in .claude/.state first."""
+        dst = os.path.join(SKILLS_DIR, sk)
+        old = skill_files(dst)
+        if old == new:
+            return
+        if old:
+            shutil.copytree(dst, os.path.join(keep, sk))
+        shutil.rmtree(dst, ignore_errors=True)
+        for rel, data in new.items():
+            p = os.path.join(dst, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(data)
+
     for sk in sorted(ours - set(want)):
-        shutil.rmtree(os.path.join(SKILLS_DIR, sk), ignore_errors=True)
+        replace(sk, {})
     done = []
     for sk, src in sorted(want.items()):
         if not os.path.isdir(src):
             continue
-        dst = os.path.join(SKILLS_DIR, sk)
-        if os.path.isdir(dst) and sk not in ours and sk != "setup":
+        if os.path.isdir(os.path.join(SKILLS_DIR, sk)) and sk not in ours and sk != "setup":
             continue      # a user skill with the same name wins
-        shutil.rmtree(dst, ignore_errors=True)
-        shutil.copytree(src, dst)
-        for base, _, files in os.walk(dst):
-            for f in files:
-                if f.endswith(".md"):
-                    p = os.path.join(base, f)
-                    lib.write_text(p, render(lib.read_text(p), cfg))
+        replace(sk, skill_files(src, cfg))
         done.append(sk)
     cfg["skills_installed"] = done
     return done
+
+
+def skill_files(folder, cfg=None):
+    """{relative path: bytes}; with cfg the names are filled in, as the installed copy has them."""
+    out = {}
+    for base, _, files in os.walk(folder):
+        for f in files:
+            p = os.path.join(base, f)
+            with open(p, "rb") as fh:
+                data = fh.read()
+            if f.endswith(".md"):
+                data = data.replace(b"\r\n", b"\n")
+                if cfg:
+                    data = render(data.decode("utf-8"), cfg).encode("utf-8")
+            out[os.path.relpath(p, folder)] = data
+    return out
 
 
 def ensure_gitignore():
@@ -187,7 +234,11 @@ def git(*args):
 
 
 def detach():
-    """origin -> upstream, so private notes are not pushed to the public template."""
+    """origin -> upstream, so private notes are not pushed to the public template.
+
+    The rename alone is not enough: git moves the branch's tracking along with it, so a plain
+    `git push` would still go to the template. The push address is replaced by one that cannot
+    work, and the branch stops tracking."""
     rc, remotes = git("remote")
     names = remotes.split()
     if rc != 0 or "origin" not in names:
@@ -195,7 +246,26 @@ def detach():
     if "upstream" in names:
         return "remote `upstream` already exists; left as is"
     rc, _ = git("remote", "rename", "origin", "upstream")
-    return "remote origin renamed to upstream" if rc == 0 else "could not rename remote origin"
+    if rc != 0:
+        return "could not rename remote origin"
+    return "remote origin renamed to upstream" + (", pushing to it is disabled" if seal_upstream() else
+                                                  "; could NOT disable pushing to it")
+
+
+def seal_upstream():
+    rc, _ = git("remote", "set-url", "--push", "upstream", PUSH_DISABLED)
+    git("branch", "--unset-upstream")
+    return rc == 0
+
+
+def repair_detach(cfg):
+    """Folders detached before v0.2.3 still push to the template with a plain `git push`."""
+    import git_sync
+    rc, ref = git("rev-parse", "--abbrev-ref", "@{u}")
+    if rc == 0 and ref.startswith("upstream/"):
+        rc, url = git("remote", "get-url", "--push", "upstream")
+        if rc == 0 and git_sync._norm_url(url) == git_sync._norm_url(cfg.get("upstream")):
+            seal_upstream()
 
 
 def apply(cfg=None):
@@ -208,6 +278,7 @@ def apply(cfg=None):
     skills = sync_skills(cfg)
     write_claude_md(cfg)
     ensure_gitignore()
+    repair_detach(cfg)
     lib.write_json(lib.INSTALLED, cfg)
     machine.probe()
     changed, _ = machine.apply_settings()

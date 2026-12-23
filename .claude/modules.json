@@ -9,6 +9,7 @@
         {"event": "SessionStart", "script": "hook.py", "args": "start", "timeout": 30},
         {"event": "SessionStart", "script": "session_context.py", "args": "threads", "timeout": 15},
         {"event": "SessionStart", "script": "session_context.py", "args": "rules", "timeout": 15},
+        {"event": "SessionStart", "matcher": "compact", "script": "session_context.py", "args": "compact", "timeout": 10},
         {"event": "UserPromptSubmit", "script": "hook.py", "args": "prompt", "timeout": 5},
         {"event": "UserPromptSubmit", "script": "recall.py", "timeout": 30},
         {"event": "SessionEnd", "script": "hook.py", "args": "end", "timeout": 10},
@@ -86,7 +87,7 @@
       "summary": "Rarely used MCP servers move behind one local proxy (avelino/mcp): started on first call, shut down when idle. Saves RAM per terminal and keeps the tool list short.",
       "hooks": [],
       "skills": ["mcp-hub"],
-      "touches_outside_folder": "Installs the proxy binary under ~/.mcp-proxy, writes ~/.config/mcp/servers.json and edits ~/.claude.json (backed up first). Only runs when you explicitly ask for it."
+      "touches_outside_folder": "Installs the proxy binary under ~/.mcp-proxy (its first start downloads a library to ~/.chrondb), writes ~/.config/mcp/servers.json and edits ~/.claude.json (backed up first). Only runs when you explicitly ask for it."
     },
     "brain-web": {
       "title": "Brain in the browser",

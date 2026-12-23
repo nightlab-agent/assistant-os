@@ -1,5 +1,5 @@
-"""SessionStart extra context: prints ONE section (threads | rules).
-Use: python session_context.py threads|rules   -> SessionStart JSON on stdout
+"""SessionStart extra context: prints ONE section (threads | rules | compact).
+Use: python session_context.py threads|rules|compact   -> SessionStart JSON on stdout
 
 Why separate hooks: Claude Code cuts each hook's additionalContext at 10,000 characters - past
 that the WHOLE text is saved to a file and only a small preview + path enters the context
@@ -18,6 +18,7 @@ import lib  # noqa: E402
 
 BUDGET = 9500          # hard cap 10,000; leave room for headers + JSON escapes
 THREAD_MAX = 900       # the most one thread may take
+COMPACT_MAX = 5        # work records given back after a compaction
 LIMITS = {"Last-Session.md": 14000, "Threads.md": 45000}   # past this: archive before writing
 SUGGESTION = os.path.join(lib.STATE_DIR, "memory-suggestion.md")
 SUMMARY_DATE = re.compile(r"Summary \((\d{4})-(\d{2})-(\d{2})")
@@ -136,11 +137,31 @@ def rules():
     return pre + head_tail(text, b - len(pre), "memory/Rules.md")
 
 
+def compact():
+    """After a compaction: the last work records of THIS session. The summary blurs what was just
+    done, so the assistant repeats finished work; the other sections know only earlier sessions."""
+    data = lib.read_hook_input()
+    sid = str(data.get("session_id") or "")[:8]
+    if data.get("source") != "compact" or not re.match(r"^[0-9a-f]{8}$", sid):
+        return ""
+    import work_log
+    mine = [r for r in work_log.records() if r[1].get("session") == sid][:COMPACT_MAX]
+    lines = []
+    for when, meta, body, _ in reversed(mine):
+        refs = [r for r in re.findall(r'"([^"]+)"', meta.get("refs", "")) if work_log.is_private(r) is False]
+        lines.append("- %s %s%s" % (when.astimezone().strftime("%H:%M"), " ".join(body.split("\n\n", 1)[0].split())[:300],
+                                    " (ref: %s)" % ", ".join(refs[:3]) if refs else ""))
+    if not lines:
+        return ""
+    return ("[Memory - after compaction: this session's work records, oldest first]\n" + "\n".join(lines) +
+            "\nThis is done; do not redo it. Before repeating an approach that failed, check this list.")
+
+
 def main():
     if lib.already_invoked():
         return
     part = sys.argv[1] if len(sys.argv) > 1 else ""
-    lib.emit("SessionStart", {"threads": threads, "rules": rules}.get(part, lambda: "")())
+    lib.emit("SessionStart", {"threads": threads, "rules": rules, "compact": compact}.get(part, lambda: "")())
 
 
 if __name__ == "__main__":

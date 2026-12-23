@@ -121,13 +121,17 @@ def checks():
         add("worker channel", any(up.values()), "opencode: %s, api: %s" % (up["opencode"], up["api"]), warn=True)
     if "sync" in mods:
         import git_sync
-        add("sync remote is private", not git_sync.tracks_template(),
-            "branch tracks the public template: add your own private remote")
+        bad = git_sync.tracks_template()
+        add("sync remote is private", not bad,
+            "branch tracks the public template: add your own private remote" if bad else "")
     if "mcp-hub" in mods:
         import mcp_hub
         s = mcp_hub.status()
-        add("mcp hub running", s["running"], "binary: %s, servers: %d" % (s["binary"] or "missing", len(s["servers"])),
-            warn=True)
+        if not s["servers"] and not s["hub_registered"]:      # nothing moved yet, or everything restored
+            add("mcp hub running", True, "not needed: no server is behind the hub")
+        else:
+            add("mcp hub running", s["running"], "binary: %s, servers: %d" % (s["binary"] or "missing", len(s["servers"])),
+                warn=True)
     return out
 
 

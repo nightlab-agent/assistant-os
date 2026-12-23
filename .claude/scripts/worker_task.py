@@ -84,6 +84,24 @@ def api_cfg():
     return dict(a, key=key) if key else None
 
 
+def why_missing(backend):
+    """The next step for the user, not just "missing"."""
+    if backend == "opencode":
+        return "CLI not found: install OpenCode (https://opencode.ai)"
+    try:
+        with open(CONFIG, encoding="utf-8-sig") as f:
+            a = (json.load(f) or {}).get("api") or {}
+    except FileNotFoundError:
+        a = {}
+    except ValueError as e:
+        return ".claude/workers.json is not valid JSON: %s" % e
+    for k in ("url", "key_file"):
+        if not a.get(k):
+            return "not configured: no api.%s in .claude/workers.json" % k
+    path = os.path.expanduser(a["key_file"])
+    return "key file %s: %s" % ("is empty" if os.path.exists(path) else "not found", path)
+
+
 def available():
     return {"opencode": bool(opencode_exe()), "api": bool(api_cfg())}
 
@@ -107,8 +125,11 @@ def build_prompt(a):
         raise SystemExit("REFUSED: the prompt looks like it contains a secret")
     parts = [GUARD, "# Task\n", prompt.strip(), "\n"]
     for f in a.file or []:
-        with open(f, encoding="utf-8", errors="replace") as fh:
-            text = fh.read()
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError as e:
+            raise SystemExit("cannot read --file %s: %s" % (f, e.strerror))
         why = refuse(os.path.abspath(f), text)
         if why:
             raise SystemExit("REFUSED (%s): %s" % (why, f))
@@ -124,7 +145,7 @@ def build_prompt(a):
 def run_opencode(full, model, timeout):
     exe = opencode_exe()
     if not exe:
-        return None, "opencode not found", {}
+        return None, why_missing("opencode"), {}
     work = tempfile.mkdtemp(prefix="worker-")   # empty directory: the worker cannot see this folder
     try:
         pf = os.path.join(work, "task.md")
@@ -159,7 +180,7 @@ def run_opencode(full, model, timeout):
 def run_api(full, model, timeout):
     a = api_cfg()
     if not a:
-        return None, "api channel not configured (.claude/workers.json)", {}
+        return None, why_missing("api"), {}
     body = {"model": model, "temperature": 0.2, "messages": [{"role": "user", "content": full}]}
     req = urllib.request.Request(a["url"].rstrip("/") + "/chat/completions",
                                  data=json.dumps(body).encode("utf-8"),
@@ -212,8 +233,8 @@ def one_run(a, full, exclude=()):
             return row, out
         errors.append("%s/%s: %s" % (b, model, err))
         sys.stderr.write("failed -> %s/%s: %s\n" % (b, model, err))
-    raise SystemExit("ERROR: no channel answered. " + " | ".join(errors or ["no channel available: "
-                     "install OpenCode or configure an api channel"]))
+    raise SystemExit("ERROR: no channel answered. " + " | ".join(
+        errors or ["%s: %s" % (b, why_missing(b)) for b in RUNNERS]))
 
 
 def cmd_run(a):
@@ -237,7 +258,7 @@ def cmd_check(a):
     up = available()
     for b in ("opencode", "api"):
         if not up[b]:
-            print("%-9s MISSING (%s)" % (b, "CLI not found" if b == "opencode" else "not configured"))
+            print("%-9s MISSING (%s)" % (b, why_missing(b)))
             continue
         model = model_for(b, "read")
         t0 = time.time()

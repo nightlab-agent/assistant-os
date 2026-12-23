@@ -65,8 +65,8 @@ yazılmaz. Öteki klasörler eskisi gibi davranır.
 
 Tek istisna `mcp-hub` modülüdür ve işe başlamadan önce bunu söyler: genel MCP ayarını değiştirir.
 
-`--detach`, git'teki `origin` adresini `upstream` olarak yeniden adlandırır; böylece özel
-notların yanlışlıkla bu açık depoya gönderilemez. Yedek ya da senkron istiyorsan kendi özel
+`--detach`, git'teki `origin` adresini `upstream` olarak yeniden adlandırır ve oraya gönderimi
+kapatır; böylece özel notların yanlışlıkla bu açık depoya gönderilemez. Yedek ya da senkron istiyorsan kendi özel
 depo adresini ekle.
 
 ## Klasörde ne var
@@ -143,7 +143,7 @@ başında bu makinede ne var ne yok, öteki makinelerinde ne var görünür. Ara
 makinede kapanır. Hook ayarı tek tanım dosyasından üretilir; iki makine birbirinden kaymaz.
 
 **Doctor ve testler.** `doctor.py` sağlığı dışarıdan gözlemle ölçer: her hook'u stdin'den JSON
-vererek çalıştırır, gerçek çıktıya bakar. `test_system.py` (42 test) sistemi geçici bir kopyaya
+vererek çalıştırır, gerçek çıktıya bakar. `test_system.py` sistemi geçici bir kopyaya
 kurup uçtan uca dener. Arka plan hataları sessiz kalmaz, sonraki oturum başında gösterilir.
 
 ## Seçmeli modüller
@@ -160,7 +160,7 @@ Kurulumda seçilir; sonra `python .claude/scripts/setup.py enable|disable <modü
 | `daily-log` | Oturum başına `log/daily/` kaydı. Model kipi konuşmayı hafızayla karşılaştırıp öneri bırakır. | model kipi az miktar Claude kotası harcar |
 | `sync` | Oturum başında çek, sonunda commit + push; kendi özel depona. Ayrışmayı bildirir, açık şablona göndermeyi reddeder. | özel bir git deposu gerekir |
 | `workers` | Uzun okuma, sayma, sınıflama, mekanik dönüşüm [OpenCode](https://opencode.ai) ya da OpenAI uyumlu bir uç üzerinden ücretsiz modellere gider. Claude planlar, doğrular, puanlar, yazar. | metin üçüncü tarafa gider; ücretsiz kotalar sınırlı |
-| `mcp-hub` | Seyrek kullanılan MCP sunucuları tek yerel proxy'nin ([avelino/mcp](https://github.com/avelino/mcp)) arkasına geçer; ilk çağrıda açılır, boşta kapanır. | **genel ayarı değiştirir**: `~/.claude.json`, `~/.config/mcp/`, `~/.mcp-proxy/` (yedeklenir, varsayılan kuru çalıştırma, tek komutla geri alınır) |
+| `mcp-hub` | Seyrek kullanılan MCP sunucuları tek yerel proxy'nin ([avelino/mcp](https://github.com/avelino/mcp)) arkasına geçer; ilk çağrıda açılır, boşta kapanır. | **genel ayarı değiştirir**: `~/.claude.json`, `~/.config/mcp/`, `~/.mcp-proxy/`, `~/.chrondb/` (yedeklenir, varsayılan kuru çalıştırma, tek komutla geri alınır) |
 | `lesson-areas` | Alana özgü dersler `memory/lessons/INDEX-<alan>.md` dosyasına gider; eşleşen dosyaya (uzantı ya da `areas.json` yol deseni) dokununca o dizin oturumda bir kez gelir, `INDEX.md` ders çoğaldıkça kısa kalır. | yok |
 | `brain-web` | Hafıza, dersler, iş kaydı, karne ve sağlık için salt okunur yerel web sayfası. | `127.0.0.1:8787` açar |
 
@@ -194,7 +194,7 @@ dosya önce yedeklenir.
 
 `.claude/settings.local.json` dosyasını sil, hook'lar durur. Notların düz Markdown'dur, sistem
 olmadan da okunur. `mcp-hub` kullandıysan önce
-`python .claude/scripts/mcp_hub.py restore --apply` ve `autostart --remove --apply`.
+`python .claude/scripts/mcp_hub.py restore --apply`, `autostart --remove --apply` ve `stop`.
 
 ## Sınırlar
 

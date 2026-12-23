@@ -115,23 +115,25 @@ def system_files(root):
     return sorted(set(p.replace("\\", "/") for p in out))
 
 
-def merge_guards(src_root, backup):
-    """Add guards that are new upstream; never change or remove the user's."""
-    path = os.path.join(lib.CLAUDE_DIR, "guards.json")
+GUARDS = os.path.join(lib.CLAUDE_DIR, "guards.json")
+
+
+def new_guards(src_root):
+    """-> (whole upstream file, the guards the user does not have yet)."""
     new = lib.read_json(os.path.join(src_root, ".claude", "templates", "root", ".claude", "guards.json"))
-    if not new:
-        return 0
-    cur = lib.read_json(path)
-    if not cur:
-        lib.write_json(path, new)
-        return len(new.get("guards") or [])
-    have = {g.get("id") for g in cur.get("guards") or []}
-    add = [g for g in new.get("guards") or [] if g.get("id") not in have]
-    if add:
-        shutil.copy2(path, os.path.join(backup, "guards.json"))
+    have = {g.get("id") for g in lib.read_json(GUARDS).get("guards") or []}
+    return new, [g for g in new.get("guards") or [] if g.get("id") not in have]
+
+
+def merge_guards(new, add, backup):
+    """Add guards that are new upstream; never change or remove the user's."""
+    cur = lib.read_json(GUARDS)
+    if add and cur:
+        shutil.copy2(GUARDS, os.path.join(backup, "guards.json"))
         cur.setdefault("guards", []).extend(add)
-        lib.write_json(path, cur)
-    return len(add)
+        lib.write_json(GUARDS, cur)
+    elif add:
+        lib.write_json(GUARDS, new)
 
 
 def changelog_between(root, old, new):
@@ -161,25 +163,38 @@ def apply(src=None):
         new = local_version(root)
         if os.path.abspath(root) == os.path.abspath(lib.ROOT):
             raise SystemExit("source is this folder")
-        backup = os.path.join(lib.STATE_DIR, "backup-" + time.strftime("%Y%m%d-%H%M%S"))
-        os.makedirs(backup, exist_ok=True)
+        half = last_backup()
+        if half and lib.read_json(os.path.join(half, "manifest.json")).get("done") is False:
+            print("the previous update stopped half way; undoing it first")
+            undo(half)
+            old = local_version()
         replaced, added = [], []
         for rel in system_files(root):
-            s, d = os.path.join(root, rel), os.path.join(lib.ROOT, rel)
-            if os.path.exists(d):
-                if filecmp.cmp(s, d, shallow=False):
-                    continue
-                b = os.path.join(backup, rel)
-                os.makedirs(os.path.dirname(b), exist_ok=True)
-                shutil.copy2(d, b)
-                replaced.append(rel)
-            else:
+            d = os.path.join(lib.ROOT, rel)
+            if not os.path.exists(d):
                 added.append(rel)
+            elif not filecmp.cmp(os.path.join(root, rel), d, shallow=False):
+                replaced.append(rel)
+        upstream_guards, add = new_guards(root)
+        if not (replaced or added or add):
+            print("already up to date (%s); nothing changed" % old)      # no empty backup to roll back to
+            return 0
+        backup = os.path.join(lib.STATE_DIR, "backup-" + time.strftime("%Y%m%d-%H%M%S"))
+        os.makedirs(backup, exist_ok=True)
+        for rel in replaced:
+            b = os.path.join(backup, rel)
+            os.makedirs(os.path.dirname(b), exist_ok=True)
+            shutil.copy2(os.path.join(lib.ROOT, rel), b)
+        # The manifest is written before the first file changes: an update killed half way can be undone.
+        man = {"from": old, "to": new, "replaced": replaced, "added": added, "source": str(src),
+               "guards_added": [g.get("id") for g in add], "done": False}
+        lib.write_json(os.path.join(backup, "manifest.json"), man)
+        for rel in replaced + added:
+            d = os.path.join(lib.ROOT, rel)
             os.makedirs(os.path.dirname(d), exist_ok=True)
-            shutil.copy2(s, d)
-        guards = merge_guards(root, backup)
-        lib.write_json(os.path.join(backup, "manifest.json"),
-                       {"from": old, "to": new, "replaced": replaced, "added": added, "source": str(src)})
+            shutil.copy2(os.path.join(root, rel), d)
+        merge_guards(upstream_guards, add, backup)
+        lib.write_json(os.path.join(backup, "manifest.json"), dict(man, done=True))
         notes = changelog_between(root, old, new)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -187,13 +202,14 @@ def apply(src=None):
     py = sys.executable
     env = dict(os.environ, ASSISTANT_ROOT=lib.ROOT)
     r1 = subprocess.run([py, os.path.join(lib.SCRIPTS, "setup.py"), "apply"], cwd=lib.ROOT, env=env,
-                        capture_output=True, encoding="utf-8", errors="replace")
+                        capture_output=True, encoding="utf-8", errors="replace", creationflags=lib.NO_WINDOW)
     test = os.path.join(lib.CLAUDE_DIR, "tests", "test_system.py")
     # ASSISTANT_UPDATE_RUNNING: the suite's own update tests must not start another update
     r2 = subprocess.run([py, test], cwd=lib.ROOT, capture_output=True, encoding="utf-8", errors="replace",
+                        creationflags=lib.NO_WINDOW,
                         env=dict(os.environ, ASSISTANT_UPDATE_RUNNING="1")) if os.path.exists(test) else None
     lib.write_json(CACHE, {"ts": time.time(), "local": new, "remote": new, "newer": False, "error": None})
-    out = {"from": old, "to": new, "replaced": len(replaced), "added": len(added), "new_guards": guards,
+    out = {"from": old, "to": new, "replaced": len(replaced), "added": len(added), "new_guards": len(add),
            "backup": os.path.relpath(backup, lib.ROOT).replace("\\", "/"),
            "setup_apply": "ok" if r1.returncode == 0 else (r1.stderr or r1.stdout)[-400:],
            "tests": "not found" if r2 is None else ("passed" if r2.returncode == 0
@@ -208,13 +224,18 @@ def apply(src=None):
     return 0
 
 
-def rollback():
-    backups = sorted(d for d in os.listdir(lib.STATE_DIR) if d.startswith("backup-")) \
+def last_backup():
+    names = sorted(d for d in os.listdir(lib.STATE_DIR) if d.startswith("backup-")) \
         if os.path.isdir(lib.STATE_DIR) else []
-    if not backups:
-        raise SystemExit("no backup found")
-    backup = os.path.join(lib.STATE_DIR, backups[-1])
+    return os.path.join(lib.STATE_DIR, names[-1]) if names else None
+
+
+def undo(backup):
+    """Put the files of one backup back. -> its manifest"""
     man = lib.read_json(os.path.join(backup, "manifest.json"))
+    if not man:      # written by a version before 0.2.3 that was killed half way
+        man = {"replaced": [os.path.relpath(os.path.join(b, f), backup) for b, _, fs in os.walk(backup)
+                            for f in fs if os.path.join(b, f) != os.path.join(backup, "guards.json")]}
     for rel in man.get("replaced") or []:
         s = os.path.join(backup, rel)
         if os.path.exists(s):
@@ -224,13 +245,27 @@ def rollback():
             os.remove(os.path.join(lib.ROOT, rel))
         except OSError:
             pass
-    if os.path.exists(os.path.join(backup, "guards.json")):
-        shutil.copy2(os.path.join(backup, "guards.json"), os.path.join(lib.CLAUDE_DIR, "guards.json"))
-    subprocess.run([sys.executable, os.path.join(lib.SCRIPTS, "setup.py"), "apply"], cwd=lib.ROOT,
-                   env=dict(os.environ, ASSISTANT_ROOT=lib.ROOT), capture_output=True)
+    old_guards = os.path.join(backup, "guards.json")
+    if "guards_added" in man:      # take out what the update put in; guards edited since then stay
+        cur, gone = lib.read_json(GUARDS), set(man["guards_added"])
+        if gone and cur:
+            cur["guards"] = [g for g in cur.get("guards") or [] if g.get("id") not in gone]
+            lib.write_json(GUARDS, cur)
+    elif os.path.exists(old_guards):
+        shutil.copy2(old_guards, GUARDS)
     shutil.move(backup, backup.replace("backup-", "rolledback-"))
+    return man
+
+
+def rollback():
+    backup = last_backup()
+    if not backup:
+        raise SystemExit("no backup found")
+    man = undo(backup)
+    subprocess.run([sys.executable, os.path.join(lib.SCRIPTS, "setup.py"), "apply"], cwd=lib.ROOT,
+                   env=dict(os.environ, ASSISTANT_ROOT=lib.ROOT), capture_output=True, creationflags=lib.NO_WINDOW)
     print("rolled back to %s (%d files restored, %d removed)" % (
-        man.get("from"), len(man.get("replaced") or []), len(man.get("added") or [])))
+        man.get("from") or local_version(), len(man.get("replaced") or []), len(man.get("added") or [])))
     return 0
 
 

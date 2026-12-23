@@ -122,7 +122,8 @@ def set_fields(pairs):
         changed.append(k)
     save(cfg, prof)
     if {"assistant_name", "user_name", "language"} & set(changed):
-        import setup  # identity changed: CLAUDE.md is generated from it
+        import setup  # identity changed: CLAUDE.md, Core.md and the skills carry the old one
+        setup.rename_identity(cfg, lib.config())
         setup.apply()
     return changed
 

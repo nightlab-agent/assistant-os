@@ -289,6 +289,11 @@ def run_claude_p(prompt, model="haiku", timeout=90):
 SECRET_RE = re.compile(
     r"(sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}|"
     r"AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|"
+    # Stripe / RevenueCat, Hugging Face, npm, Groq, xAI, Replicate, Docker Hub, Supabase, Google OAuth, NVIDIA
+    r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}|\bhf_[A-Za-z0-9]{30,}|\bnpm_[A-Za-z0-9]{30,}|"
+    r"\bgsk_[A-Za-z0-9]{30,}|\bxai-[A-Za-z0-9]{30,}|\br8_[A-Za-z0-9]{30,}|\bdckr_pat_[A-Za-z0-9_-]{20,}|"
+    r"\bsbp_[A-Za-z0-9]{30,}|\bya29\.[A-Za-z0-9_-]{30,}|\bnvapi-[A-Za-z0-9_-]{30,}|"
+    r"\bBearer\s+[A-Za-z0-9._~+/-]{20,}|\b(?:AccountKey|SharedAccessKey)=[A-Za-z0-9+/]{20,}|"
     r"(?i:\b(password|passwd|secret|api[_-]?key|token)\b\s*[:=]\s*['\"]?[^\s'\"]{8,}))")
 
 
