@@ -8,13 +8,15 @@ Binds to 127.0.0.1 only and refuses requests for any other host name. Serves not
 No JavaScript dependencies, no network calls: one page rendered by the standard library.
 """
 import html
+import http.client
 import http.server
 import json
 import os
 import re
+import secrets
+import socket
 import sys
 import urllib.parse
-import urllib.request
 import webbrowser
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -163,7 +165,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         u = urllib.parse.urlparse(self.path)
         if u.path == "/ping":
-            data, ctype = b"ok", "text/plain"
+            data, ctype = b"ok " + self.server.run_id.encode("ascii"), "text/plain"
         elif u.path == "/":
             tab = (urllib.parse.parse_qs(u.query).get("tab") or ["bridge"])[0]
             data, ctype = page(tab).encode("utf-8"), "text/html; charset=utf-8"
@@ -174,6 +176,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")   # no page may load /ping as a script
         self.end_headers()
         self.wfile.write(data)
 
@@ -181,12 +184,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def alive(port):
+SLOW = "no answer in time"
+OLD_SERVER = ("port %s answers like a server from an older version, which cannot be told from another program. "
+              "If process %s is that server, end it yourself.")
+
+
+def ping(port, timeout=1):
+    """What the program on this port answers to /ping; SLOW after the timeout, None when nothing is there."""
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        with urllib.request.urlopen("http://127.0.0.1:%d/ping" % port, timeout=1) as r:
-            return r.read() == b"ok"
-    except Exception:   # noqa: BLE001
-        return False
+        c.request("GET", "/ping")
+        return c.getresponse().read(100)
+    except http.client.HTTPException:
+        return b""
+    except socket.timeout:   # a busy server is still running; Windows also takes seconds to refuse a closed port
+        return SLOW
+    except OSError:
+        return None
+    finally:
+        c.close()
+
+
+def is_ours(answer, state):
+    """Only the server that wrote the state file knows its token, so its process id is still its own."""
+    return bool(state.get("token")) and answer == ("ok %s" % state["token"]).encode("utf-8")
+
+
+def is_old(answer, state):
+    """Before the token, the server answered "ok" and wrote only its process id and port."""
+    return bool(state.get("pid")) and not state.get("token") and answer == b"ok"
+
+
+def alive(port):
+    return is_ours(ping(port), lib.read_json(PID_FILE))
 
 
 def main(argv):
@@ -194,7 +224,8 @@ def main(argv):
     port = int(lib.arg(argv, "--port", (lib.read_json(PID_FILE).get("port") or 8787)))
     if cmd == "serve":
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
-        lib.write_json(PID_FILE, {"pid": os.getpid(), "port": port})
+        srv.run_id = secrets.token_hex(16)
+        lib.write_json(PID_FILE, {"pid": os.getpid(), "port": port, "token": srv.run_id})
         try:
             srv.serve_forever()
         except KeyboardInterrupt:
@@ -202,6 +233,14 @@ def main(argv):
         return 0
     if cmd == "open":
         if not alive(port):
+            state, answer = lib.read_json(PID_FILE), ping(port)
+            if is_old(answer, state) and state.get("port") == port:
+                print(OLD_SERVER % (port, state["pid"]))
+                return 0
+            if isinstance(answer, bytes):
+                print("port %d is used by another program, or by a server that this folder did not start last; "
+                      "end it, or choose another port with --port" % port)
+                return 0
             lib.spawn_detached("brain_web.py", ["serve", "--port", str(port)])
             import time
             for _ in range(20):
@@ -214,22 +253,38 @@ def main(argv):
             webbrowser.open(url)
         return 0
     if cmd == "stop":
-        pid = lib.read_json(PID_FILE).get("pid")
-        if pid:
+        state = lib.read_json(PID_FILE)
+        pid, port = state.get("pid"), state.get("port") or port
+        # The system can give the number of an ended process to another program, so the number alone proves nothing.
+        answer = ping(port, timeout=5)
+        if answer is SLOW:
+            print("port %s did not answer in time; no process was ended. Try again." % port)
+            return 1
+        ours = is_ours(answer, state)
+        if pid and ours:
             try:
                 if os.name == "nt":
                     import subprocess
-                    subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
-                                   creationflags=lib.NO_WINDOW)
+                    ended = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
+                                           creationflags=lib.NO_WINDOW).returncode == 0
                 else:
                     os.kill(pid, 15)
+                    ended = True
             except OSError:
-                pass
+                ended = False
+            if not ended:
+                print("could not end the server, process %s" % pid)
+                return 1
         try:
             os.remove(PID_FILE)
         except OSError:
             pass
-        print("stopped")
+        if ours:
+            print("stopped")
+        elif is_old(answer, state):
+            print(OLD_SERVER % (port, pid))
+        else:
+            print("the server was not running; no process was ended")
         return 0
     print(__doc__)
     return 1

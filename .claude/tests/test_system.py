@@ -1010,6 +1010,122 @@ class TestBrainWeb(Base):
             proc.terminate()
             proc.wait(10)
 
+    STATE = (".claude", ".state", "brain-web.json")
+
+    def web(self, *args):
+        r = self.run_script("brain_web.py", args)
+        self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
+        return r.stdout.decode("utf-8")
+
+    def bystander(self):
+        """A process that is not the web view."""
+        proc = subprocess.Popen([PY, "-c", "import time; time.sleep(120)"])
+        self.addCleanup(proc.wait, 10)
+        self.addCleanup(proc.kill)
+        return proc
+
+    def other_server(self, body):
+        """A program that is not the web view and answers every GET with `body`. -> its port"""
+        class Other(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):   # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Other)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv.server_address[1]
+
+    def test_stop_leaves_a_process_that_is_not_the_server_alone(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            free = s.getsockname()[1]
+        token = "0" * 32
+        for name, state, says in (
+                ("nothing on the port", {"port": free, "token": token}, "was not running"),
+                ("another program on the port", {"port": self.other_server(b"ok"), "token": token}, "was not running"),
+                ("another token", {"port": self.other_server(b"ok " + b"1" * 32), "token": token}, "was not running"),
+                ("written by an older version", {"port": self.other_server(b"ok")}, "older version")):
+            with self.subTest(name):
+                proc = self.bystander()
+                self.write("/".join(self.STATE), json.dumps(dict(state, pid=proc.pid)))
+                out = self.web("stop")
+                with self.assertRaises(subprocess.TimeoutExpired, msg="stop ended a process that is not the server"):
+                    proc.wait(1)
+                self.assertIn(says, out)
+                self.assertFalse(os.path.exists(self.path(*self.STATE)))
+
+    def test_stop_without_a_state_file(self):
+        self.assertFalse(os.path.exists(self.path(*self.STATE)))
+        self.assertIn("was not running", self.web("stop", "--port", str(self.other_server(b"ok"))))
+
+    def test_stop_keeps_the_state_file_of_a_server_that_does_not_answer_in_time(self):
+        s = socket.socket()
+        self.addCleanup(s.close)
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)     # connects, but never answers
+        proc = self.bystander()
+        state = {"pid": proc.pid, "port": s.getsockname()[1], "token": "0" * 32}
+        self.write("/".join(self.STATE), json.dumps(state))
+        self.addCleanup(os.remove, self.path(*self.STATE))
+        r = self.run_script("brain_web.py", ["stop"])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(b"did not answer in time", r.stdout)
+        self.assertEqual(json.loads(self.read(*self.STATE)), state)
+        self.assertIsNone(proc.poll())
+
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0, "needs a process we may not end")
+    def test_stop_says_when_it_could_not_end_the_server(self):
+        token = "0" * 32
+        self.write("/".join(self.STATE), json.dumps(
+            {"pid": 1, "port": self.other_server(b"ok " + token.encode()), "token": token}))
+        self.addCleanup(os.remove, self.path(*self.STATE))
+        r = self.run_script("brain_web.py", ["stop"])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(b"could not end the server, process 1", r.stdout)
+        self.assertTrue(os.path.exists(self.path(*self.STATE)))
+
+    def test_open_names_the_process_of_a_server_from_an_older_version(self):
+        port = self.other_server(b"ok")
+        self.write("/".join(self.STATE), json.dumps({"pid": 4242, "port": port}))
+        self.addCleanup(os.remove, self.path(*self.STATE))
+        out = self.web("open", "--no-browser")
+        self.assertIn("older version", out)
+        self.assertIn("process 4242", out)
+
+    def test_open_stop_and_open_again(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        self.addCleanup(self.web, "stop")
+        tokens = []
+        for _ in range(2):
+            self.assertIn("http://127.0.0.1:%d/" % port, self.web("open", "--no-browser", "--port", str(port)))
+            state = json.loads(self.read(*self.STATE))
+            self.web("open", "--no-browser", "--port", str(port))
+            self.assertEqual(json.loads(self.read(*self.STATE)), state, "a second open starts no second server")
+            tokens.append(state["token"])
+            status, body = self.get(port, "127.0.0.1:%d" % port, "/ping")
+            self.assertEqual((status, body), (200, b"ok " + state["token"].encode()))
+            status, body = self.get(port, "example.com", "/ping")
+            self.assertEqual(status, 403)
+            self.assertNotIn(state["token"].encode(), body)
+            self.assertIn("stopped", self.web("stop"))
+            with self.assertRaises(OSError):
+                self.get(port, "127.0.0.1", "/ping")
+        self.assertNotEqual(tokens[0], tokens[1])
+
+    def test_open_does_not_take_another_program_for_the_server(self):
+        port = self.other_server(b"ok")
+        out = self.web("open", "--no-browser", "--port", str(port))
+        self.assertNotIn("http://", out)
+        self.assertIn("another program", out)
+
 
 @unittest.skipIf(INSTALLED_HERE, "this is an installed folder, not the public repository")
 class TestRepositoryHygiene(unittest.TestCase):

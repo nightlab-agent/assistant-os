@@ -9,6 +9,10 @@
   `git checkout -f`, `git switch --discard-changes`, `git clean --force`, `git stash drop` and
   `git branch -D` now ask too. On an existing install, copy the `pattern` lines of `force-push` and
   `discard-work` from `.claude/templates/root/.claude/guards.json` into `.claude/guards.json`.
+- **Brain-web:** `brain_web.py stop` ends a process only when the web view answers with the token from its state
+  file. After a restart or a crash, the saved process id could belong to another program, and `stop` ended that one.
+  `open` no longer takes another program on the port for the web view. A server started before this update has
+  no token: run `stop` before you update, or end it by hand.
 
 ## v0.2.5
 
