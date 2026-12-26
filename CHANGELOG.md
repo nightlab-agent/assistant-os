@@ -14,6 +14,8 @@
   `open` no longer takes another program on the port for the web view. A server started before this update has
   no token: run `stop` before you update, or end it by hand. `open` also no longer gives up on a computer that
   is slow to look up the name of 127.0.0.1.
+- **Recall, Chinese and Japanese:** questions in these languages now find their lessons and notes. The text is
+  matched by pairs of characters. The search index is built again by itself after the update.
 
 ## v0.2.5
 

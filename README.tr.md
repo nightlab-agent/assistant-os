@@ -203,7 +203,8 @@ olmadan da okunur. `mcp-hub` kullandıysan önce
 ## Sınırlar
 
 - Aynı olayın hook'ları paralel koşar; `sync` açıkken öteki makinedeki değişiklik bir oturum geç gelebilir.
-- Arama kelime eşleşmesidir, gömme (embedding) değil.
+- Arama kelime eşleşmesidir, gömme (embedding) değil. Çince ve Japonca karakter çiftleriyle eşleşir; tek
+  karakterlik bir kelime ya da yalnız hiragana ile yazılmış Japonca bir kelime bulunmaz.
 - Karne ölçüleri kayıtlardan sayılan vekil ölçülerdir; nereye bakılacağını gösterir, hüküm vermez.
 - `mcp_placement.py` içindeki RAM ölçümü şimdilik yalnız Windows'ta.
 - Ücretsiz amele modelleri kota sınırına takılır ve zaman aşımına uğrar.

@@ -41,6 +41,7 @@ ALPHA = 0.5              # the question was drowned by the note's average; weigh
 # lessons (rules) not at all: a lesson written months ago is still valid today.
 RECENCY = {"log": (0.7, 14.0), "note": (0.3, 60.0), "lesson": (0.0, 1.0)}
 KIND_WEIGHT = {"lesson": 2.0, "note": 1.0, "log": 1.0}
+INDEX_VERSION = 2        # raise it when tokens() changes: an index with other tokens finds nothing
 CACHE = os.path.join(lib.STATE_DIR, "recall-index.json")
 SEEN_DIR = os.path.join(lib.STATE_DIR, "recall-seen")
 RECALL_LOG = os.path.join(lib.LOG_DIR, "recall")
@@ -53,9 +54,26 @@ STOP = set("""the and for with this that from are was were not but you your our 
 should have has had will just about into over what when where which who why how does did done
 its it's i'm there here then than them they their very more most some any all also please
 let lets want need make made take look see yes no okay""".split())
+# The same for Chinese. A run of characters is split at these before it is cut into pairs, so
+# they leave no pairs with their neighbours either. A longer word stands before its parts. The
+# brackets keep words that only contain one of these: 所有权, 目的 (but not 项目的), 了解, 出现在.
+CJK_STOP = re.compile("|".join("""为什么 為什麼 什么 什麼 怎么样 怎麼樣 怎么 怎麼 怎样 怎樣 这个 這個 那个 那個 这些 這些
+那些 这里 這裡 那里 那裡 我们 我們 你们 你們 他们 他們 其他 其它 可以 没有 沒有 需要 应该 應該 已经 已經
+(?<![出发發实實表体體])(?:现在|現在) 所有(?![权權者制]) 如果 因为 因為 所以
+但是 还是 還是 就是 不是 是否 一个 一個 一下 继续 繼續 谢谢 謝謝 知道 看看 觉得 覺得
+(?<!目)的(?![确確]) (?<=[项項题題栏欄数數节節条條]目)的 (?<!完)了(?![解结結]) 吗 嗎 呢 (?<![酒网網])吧 啊 是
+我 你 您 (?<!吉)他 她 它 这 這 那""".split()))
 # Tokens are cut to STEM characters: a crude suffix strip that helps agglutinative languages
 # a lot (Turkish: 4 -> 48% hit rate, 5 -> 45%, 6 -> 43%, uncut -> 37%) and English a little.
 STEM = int((lib.config().get("recall") or {}).get("stem", 5))
+
+
+# Chinese and Japanese have no spaces between words: Han, hiragana and katakana, as fold() leaves them.
+CJK_RUN = re.compile("[\u3005-\u3007\u3041-\u3096\u309d\u309e\u30a1-\u30fa\u30fc-\u30fe"
+                     "\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U0003ffff]+")
+KATAKANA = re.compile("[\u30a1-\u30fe]+")
+PARTICLE = re.compile("[をのはかにてとも]")      # が and で are か and て after fold()
+HIRAGANA_PAIR = re.compile("[\u3041-\u309e]{2}")
 
 
 def fold(s):
@@ -64,9 +82,39 @@ def fold(s):
     return "".join(c for c in s if not unicodedata.combining(c)).lower()
 
 
+def cjk_parts(s):
+    """The Chinese and Japanese stretches of folded text, without the words in CJK_STOP."""
+    return [part for run in CJK_RUN.findall(s) for part in CJK_STOP.split(run)]
+
+
+def count_words(found, parts, limit):
+    """How many words the found tokens of a question stand for. Pairs overlap, so one word gives
+    several: '数据库' two, 'データベース' five. Pairs that share a character count once, and so
+    does a stretch of katakana. A pair with a particle ('の設', '定を') is no word of its own.
+    At most `limit`, where the
+    count stops: a pasted text can be long."""
+    words = {t for t in found if not CJK_RUN.match(t)}
+    for part in parts:
+        i = 0
+        while i < len(part) - 1 and len(words) < limit:
+            pair = part[i:i + 2]
+            if pair not in found or PARTICLE.search(pair):
+                i += 1
+                continue
+            words.add(pair)
+            i += 2
+            if KATAKANA.match(pair[1]):
+                i = KATAKANA.match(part, i - 1).end()
+    return min(limit, len(words))
+
+
 def tokens(s):
-    out = []
     s = fold(s)
+    # Overlapping pairs of characters find a word without a dictionary: '数据库' -> '数据', '据库'.
+    # Pairs of hiragana only are left out: they are mostly grammar ('ください', 'します').
+    out = [part[i:i + 2] for part in cjk_parts(s) for i in range(len(part) - 1)
+           if not HIRAGANA_PAIR.match(part, i)]
+    s = CJK_RUN.sub("\n", s)
     # "type-c" / "type c" / "typec" are the same thing: also count the joined form
     joined = re.findall(r"[a-z0-9]+[-_ ][a-z0-9]{1,2}\b", s)
     words = re.findall(r"[^\W_]+", s) + [re.sub(r"[-_ ]", "", j) for j in joined]
@@ -181,7 +229,8 @@ def build_index(archive=False):
             plen += sum(p.values())
             for t in p:
                 pdf[t] = pdf.get(t, 0) + 1
-    return {"docs": docs, "df": df, "n": len(base), "pdf": pdf, "pn": pn, "pavg": plen / max(1, pn),
+    return {"version": INDEX_VERSION, "docs": docs, "df": df, "n": len(base), "pdf": pdf, "pn": pn,
+            "pavg": plen / max(1, pn),
             "avg": sum(d["len"] for d in base) / max(1, len(base)), "built": time.time(), "root": lib.ROOT}
 
 
@@ -197,7 +246,8 @@ def newest_mtime():
 
 def load_index():
     idx = lib.read_json(CACHE)
-    if idx.get("root") == lib.ROOT and idx.get("built", 0) >= newest_mtime() and idx.get("docs") is not None:
+    if (idx.get("version") == INDEX_VERSION and idx.get("root") == lib.ROOT
+            and idx.get("built", 0) >= newest_mtime() and idx.get("docs") is not None):
         return idx
     idx = build_index()
     try:
@@ -233,15 +283,14 @@ def search(idx, query, k1=1.4, b=0.75, now=None):
     q = set(tokens(query))
     if not q or not idx.get("docs"):
         return []
+    parts = cjk_parts(fold(query))
+    need = count_words(q, parts, 2)
     pen = penalised()
     scored = []
     for d in idx["docs"]:
-        s, matched = 0.0, 0
-        for t in q:
-            f = d["tf"].get(t)
-            if not f:
-                continue
-            matched += 1
+        s, matched = 0.0, q.intersection(d["tf"])
+        for t in matched:
+            f = d["tf"][t]
             n_t = idx["df"].get(t, 0)
             idf = math.log(1 + (idx["n"] - n_t + 0.5) / (n_t + 0.5))
             s += idf * f * (k1 + 1) / (f + k1 * (1 - b + b * d["len"] / max(1.0, idx["avg"])))
@@ -250,16 +299,15 @@ def search(idx, query, k1=1.4, b=0.75, now=None):
             for p in d["ps"]:
                 plen = sum(p.values())
                 ps = 0.0
-                for t in q:
-                    f = p.get(t)
-                    if f:
-                        p_t = idx["pdf"].get(t, 0)
-                        idf = math.log(1 + (idx["pn"] - p_t + 0.5) / (p_t + 0.5))
-                        ps += idf * f * (k1 + 1) / (f + k1 * (1 - b + b * plen / max(1.0, idx["pavg"])))
+                for t in matched.intersection(p):
+                    f = p[t]
+                    p_t = idx["pdf"].get(t, 0)
+                    idf = math.log(1 + (idx["pn"] - p_t + 0.5) / (p_t + 0.5))
+                    ps += idf * f * (k1 + 1) / (f + k1 * (1 - b + b * plen / max(1.0, idx["pavg"])))
                 best = max(best, ps)
             s += ALPHA * best
         # a single-word coincidence is not a reason to inject (unless the question is one word)
-        if s > 0 and matched >= min(2, len(q)):
+        if s > 0 and count_words(matched, parts, need) >= need:
             s *= KIND_WEIGHT.get(d["kind"], 1.0) * recency(d, now_day)
             if d["kind"] == "lesson" and d["id"] in pen:
                 s *= PENALTY
@@ -317,10 +365,17 @@ def render(chosen, query, budget=BUDGET):
     return "\n\n".join(parts)
 
 
+def too_short(prompt):
+    """Under 8 characters there is nothing to search for. A Chinese or Japanese one says about as
+    much as two letters, so it counts twice: '数据库怎么备份' is a whole question."""
+    prompt = prompt.strip()
+    return len(prompt) + sum(len(run) for run in CJK_RUN.findall(prompt)) < 8
+
+
 def hook():
     data = lib.read_hook_input()
     prompt = str(data.get("prompt") or "")
-    if len(prompt.strip()) < 8 or lib.already_invoked():
+    if too_short(prompt) or lib.already_invoked():
         return
     sid = lib.session_id(data)
     seen_path = os.path.join(SEEN_DIR, sid + ".json")

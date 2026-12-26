@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -467,6 +468,74 @@ class TestRecallAndLessons(Base):
     def test_small_talk_injects_nothing(self):
         out, _ = self.hook("recall.py", [], {"session_id": "55555555", "prompt": "ok thanks, go on please"})
         self.assertEqual(out, {})
+
+    CJK_LESSONS = {
+        "zh-backup": ("部署服务器之前先备份数据库", "重启或部署服务器之前，必须先备份数据库。上次没有备份，丢了一天的订单数据。"),
+        "zh-nginx": ("修改 nginx 配置后要重启 nginx 服务", "改完配置文件先运行 nginx -t 检查语法，再重启服务，否则网站会中断。"),
+        "zh-ask": ("不清楚需求的时候先问用户", "如果我们不知道用户想要什么，可以先问一个问题，不要自己猜。"),
+        "ja-backup": ("デプロイ前にデータベースのバックアップを取る",
+                      "サーバーにデプロイする前に、必ずデータベースのバックアップを取ってください。"),
+        "ja-font": ("PDFの日本語フォントを埋め込む", "請求書のPDFを作るときは、日本語フォントを埋め込まないと文字化けします。"),
+        "ja-screen": ("画面の設定を保存する", "画面の設定を変えたら、必ず保存してから閉じます。"),
+        "zh-rust": ("Rust 所有权 规则", "Rust 的所有权规则：每个值只有一个所有者。"),
+        "ko-backup": ("서버 배포 전에 데이터베이스 백업", "서버를 배포하기 전에 데이터베이스를 백업하세요."),
+        "en-zebra": ("zebra migration checklist", "Run the zebra migration checklist twice."),
+        "ru-backup": ("резервная копия базы данных перед деплоем",
+                      "Перед деплоем сервера всегда нужна резервная копия базы данных."),
+    }
+
+    def recalled(self, prompt):
+        """The lessons of CJK_LESSONS that the hook adds for this message, in a session of its own."""
+        for name, (desc, body) in self.CJK_LESSONS.items():
+            if not os.path.exists(self.path("memory", "lessons", name + ".md")):
+                self.write("memory/lessons/%s.md" % name, "---\nname: %s\ndescription: %s\n---\n%s\n" % (name, desc, body))
+        out, _ = self.hook("recall.py", [], {"session_id": uuid.uuid4().hex, "prompt": prompt})
+        return [n for n in self.CJK_LESSONS if "### lesson: %s " % n in out.get("additionalContext", "")]
+
+    def test_chinese_and_japanese_questions_find_their_lesson(self):
+        for prompt, expected in (
+                ("重启服务器之前要备份数据库吗", "zh-backup"),
+                ("备份 数据库", "zh-backup"),
+                ("数据库怎么备份", "zh-backup"),            # 7 characters, a whole question
+                ("上次丢了订单数据是什么原因", "zh-backup"),
+                ("重启 nginx 服务", "zh-nginx"),             # two scripts in one line
+                ("重启nginx服务要注意什么", "zh-nginx"),
+                ("データベースのバックアップは必要ですか", "ja-backup"),
+                ("請求書のPDFが文字化けしています", "ja-font"),
+                ("画面の設定を変更したい", "ja-screen"),
+                ("什么是所有权", "zh-rust"),                  # 所有权 contains the common word 所有
+                ("데이터베이스 백업 서버 배포", "ko-backup"),
+                ("do we need the zebra migration checklist before the quokka release", "en-zebra"),
+                ("нужна ли резервная копия базы данных перед деплоем", "ru-backup")):
+            with self.subTest(prompt=prompt):
+                self.assertIn(expected, self.recalled(prompt))
+
+    def test_unrelated_chinese_and_japanese_messages_find_nothing(self):
+        for prompt in (
+                "你好，今天天气怎么样",
+                "好的，谢谢，请继续",
+                "没有问题，我们可以继续",        # words that are in almost every text
+                "服务器太慢了",                  # one shared word, two pairs
+                "これはどういう意味ですか",
+                "もう一度やり直してください",      # shares only grammar with a lesson
+                "カメラの設定を教えて",            # one shared word between two particles
+                "メニューのフォントを大きくして"):   # one shared word, four pairs
+            with self.subTest(prompt=prompt):
+                self.assertEqual(self.recalled(prompt), [])
+
+    def test_index_with_other_tokens_is_built_again(self):
+        question = "数据库怎么备份"
+        self.assertEqual(self.recalled(question), ["zh-backup"])
+        cache = self.path(".claude", ".state", "recall-index.json")
+        with open(cache, encoding="utf-8") as f:
+            index = json.load(f)
+        # what the version before this one left behind: no version, and no pairs of characters
+        del index["version"]
+        for doc in index["docs"]:
+            doc["tf"], doc["ps"] = {"old": 1}, []
+        with open(cache, "w", encoding="utf-8") as f:
+            json.dump(index, f)
+        self.assertEqual(self.recalled(question), ["zh-backup"])
 
     def test_private_note_and_private_folder_are_never_recalled(self):
         self.write("notes/zebra-plan.md", "---\ntitle: Zebra plan\nvisibility: private\n---\nquokka wombat zebra migration plan\n")
