@@ -23,7 +23,7 @@
       "id": "force-push",
       "event": "pre",
       "tools": ["Bash", "PowerShell"],
-      "pattern": "\\bgit\\b[^|;&]*\\bpush\\b[^|;&]*(--force(?!-with-lease)|\\s-f\\b)",
+      "pattern": "\\bgit(?:\\.exe)?(?:\\s+-(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+(?:\\s+(?!-)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+)?)*\\s+push\\b(?:[\\\\`]\\n|[^|;&\\n])*(?:--force(?!-with-lease)|\\s-[46dnquv]*f|\\s[\"']?\\+\\S)",
       "action": "ask",
       "message": "Force push rewrites remote history. Confirm with the user."
     },
@@ -31,9 +31,9 @@
       "id": "discard-work",
       "event": "pre",
       "tools": ["Bash", "PowerShell"],
-      "pattern": "\\bgit\\b[^|;&]*\\b(reset\\s+--hard|clean\\s+-[a-z]*f|checkout\\s+--\\s|restore\\s+(?!--staged))",
+      "pattern": "\\bgit(?:\\.exe)?(?:\\s+-(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+(?:\\s+(?!-)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+)?)*\\s+(?:reset\\b(?:[\\\\`]\\n|[^|;&\\n])*\\s--hard|clean\\b(?:[\\\\`]\\n|[^|;&\\n])*\\s(?:-[a-z]*f|--force)|checkout\\b(?:[\\\\`]\\n|[^|;&\\n])*\\s(?:--\\s|-[dlqt]*f[dlqt]*\\b|--force|\\.[\\\\/]?(?=[\\s\"');|&]|$))|switch\\b(?:[\\\\`]\\n|[^|;&\\n])*\\s(?:--discard-changes|-[dlqt]*f[dlqt]*\\b|--force)|restore\\s+(?!--staged)|stash\\s+(?:drop|clear)\\b|branch\\b(?:[\\\\`]\\n|[^|;&\\n])*\\s(?:(?-i:-[a-z]*D)|--delete\\s+--force))",
       "action": "ask",
-      "message": "This discards uncommitted work, possibly lines written by another session. Look at `git status` and `git diff` first; remove only your own changes."
+      "message": "This discards uncommitted or unmerged work, possibly lines written by another session. Look at `git status` and `git diff` first; remove only your own changes."
     },
     {
       "id": "recursive-delete",

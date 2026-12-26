@@ -5,6 +5,10 @@
 - **Work log:** use `recap --project NAME` to filter by project before applying the record limit.
 - **Daily log:** compaction and session end update the same session entry. Sessions that cross midnight
   stay on their start date, and a failed model refresh keeps the previous summary.
+- **Guard, force push and discarded work:** `git push origin +main`, `git push -uf`, `git checkout .`,
+  `git checkout -f`, `git switch --discard-changes`, `git clean --force`, `git stash drop` and
+  `git branch -D` now ask too. On an existing install, copy the `pattern` lines of `force-push` and
+  `discard-work` from `.claude/templates/root/.claude/guards.json` into `.claude/guards.json`.
 
 ## v0.2.5
 

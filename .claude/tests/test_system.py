@@ -526,6 +526,27 @@ class TestGuards(Base):
                     "git checkout -- notes/a.md", "rm -rf notes", "Remove-Item notes -Recurse -Force"):
             self.assertEqual(self.decide(cmd).get("permissionDecision"), "ask", cmd)
 
+    def test_force_push_and_discard_forms(self):
+        for cmd in ("git push origin +main", 'git push origin "+main:main"', "git push -uf origin main",
+                    "git push -fu origin main", "git push --force-with-lease --force",
+                    "git push \\\n  --force origin main", 'git -C "my dir" push -f', 'git -c user.name="A B" push -f',
+                    "git checkout .", "git checkout ./", "git checkout -f", "git checkout -f main",
+                    "git checkout HEAD -- notes/a.md", "cd notes && git checkout . && ls", "bash -c 'git checkout .'",
+                    "git switch --discard-changes main", "git switch -f main", "git clean --force", "git clean -d -f",
+                    "git clean -fdx", "git reset HEAD~1 --hard", "git --no-pager reset --hard", "git restore notes/a.md",
+                    "git stash drop", "git stash clear", "git branch -D x", "git branch -rD origin/x",
+                    "git branch --delete --force x", 'git -C "$PWD"/repo reset --hard', "git checkout .; git status",
+                    "git checkout -fq main", "git checkout -qf main", "git checkout --force main",
+                    "git switch --force main"):
+            self.assertEqual(self.decide(cmd).get("permissionDecision"), "ask", cmd)
+        for cmd in ("git checkout main", "git checkout -b x", "git checkout -bf", 'git -C "$PWD"/repo status', "git checkout main\ngit add .", "git checkout -b fix-f",
+                    "git push -u origin main", "git push origin feature-f", "git push origin a+b",
+                    "git push origin main\nls -f", "git stash", "git stash pop", "git branch -d x", "git branch --delete x",
+                    "git branch feature-D", "git switch -c x", "git clean -n", "git reset --soft HEAD~1",
+                    "git restore --staged notes/a.md", "git add src/checkout .", "git add -f src/checkout",
+                    "git commit -m 'Fix checkout -f'", "git commit -m 'Restore the header'"):
+            self.assertEqual(self.decide(cmd), {}, cmd)
+
     def test_recursive_delete_reads_flags_and_targets(self):
         for cmd in ("rm -r notes", "rm -r -f notes", "rm --recursive --force notes", "rm -f -vR notes", "rm notes -r",
                     "find notes -delete", "find . -name '*.md' -delete", "find . ! -name dist -delete",
