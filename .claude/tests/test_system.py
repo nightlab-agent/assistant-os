@@ -704,6 +704,25 @@ class TestWorkAndArchive(Base):
                 self.assertIn(expected, error)
                 self.assertEqual(len(error.strip().splitlines()), 1, error)
 
+    def test_work_log_recap_filters_project_before_limit(self):
+        for day, project in enumerate(["Outside", "Alpha", "Alpha", "Beta"], 1):
+            self.write("log/work/2000-01/%d.md" % day,
+                       "---\ncreated: 2000-01-0%dT10:00:00\nproject: %s\n---\n\nRecord %d\n"
+                       % (day, project, day))
+        args = ["recap", "--since", "2000-01-02", "--until", "2000-01-04", "--limit", "1"]
+        result = self.run_script("work_log.py", args + ["--project", "aLPHa"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = result.stdout.decode("utf-8")
+        self.assertIn("Record 3", out)
+        self.assertNotIn("Record 2", out)
+        self.assertNotIn("Record 4", out)
+        missing = self.run_script("work_log.py", args + ["--project", "Gamma"])
+        self.assertEqual(missing.returncode, 0, missing.stderr)
+        out = missing.stdout.decode("utf-8")
+        self.assertIn("Alpha", out)
+        self.assertIn("Beta", out)
+        self.assertNotIn("Outside", out)
+
     def test_work_log_recap_treats_naive_dates_as_local(self):
         self.write("log/work/2000-01/naive.md",
                    "---\ncreated: 2000-01-02T10:00:00\n---\n\nManual local record\n")

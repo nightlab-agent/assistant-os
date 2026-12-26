@@ -7,7 +7,7 @@ one file per record.
       --ref ".claude/scripts/session_close.py" --ref "memory/Decisions.md" \
       [--link https://github.com/...] [--project "name"] [--summary-file path.txt]
 
-  python .claude/scripts/work_log.py recap [--days 7] [--since 2026-10-01] [--until 2026-10-13] [--limit 30]
+  python .claude/scripts/work_log.py recap [--project NAME] [--days 7] [--since 2026-10-01] [--until 2026-10-13] [--limit 30]
 
 File: log/work/YYYY-MM/<YYYYMMDD-HHMMSS>-<machine>-<short hash>.md. One file per record, so two
 machines writing at the same moment never produce a git conflict (appending to one monthly file did).
@@ -165,6 +165,7 @@ def recap(argv):
     parser.add_argument("--days", type=_integer)
     parser.add_argument("--since", type=_date)
     parser.add_argument("--until", type=lambda value: _date(value, end=True))
+    parser.add_argument("--project", help="filter by project name, ignoring case, before limiting records")
     parser.add_argument("--limit", type=_integer, default=30)
     try:
         args = parser.parse_args(argv)
@@ -180,7 +181,16 @@ def recap(argv):
     except ValueError as exc:
         print("work_log.py recap: %s" % exc, file=sys.stderr)
         return 1
-    chosen = [k for k in records() if (low is None or k[0] >= low) and k[0] <= high][:args.limit]
+    chosen = [k for k in records() if (low is None or k[0] >= low) and k[0] <= high]
+    if args.project is not None:
+        projects = {meta["project"] for _, meta, _, _ in chosen if meta.get("project")}
+        chosen = [record for record in chosen
+                  if record[1].get("project", "").casefold() == args.project.casefold()]
+        if not chosen and projects:
+            print("No records for %s in this range. Available projects: %s" %
+                  (args.project, ", ".join(sorted(projects, key=str.casefold))))
+            return 0
+    chosen = chosen[:args.limit]
     if not chosen:
         print("No records in this range.")
         return 0
