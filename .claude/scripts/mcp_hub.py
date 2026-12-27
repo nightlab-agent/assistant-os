@@ -3,12 +3,12 @@ server on its first call and shuts it down when idle. Every Claude Code terminal
 backend instead of starting its own copy of every server.
 
 THIS IS THE ONE SCRIPT THAT WORKS OUTSIDE THE PROJECT FOLDER. It touches:
-  ~/.mcp-proxy/                the proxy binary, its log, the list of servers it took over (for undo)
+  ~/.mcp-proxy/                the proxy binary, its log, undo data including the original config
   ~/.config/mcp/servers.json   the proxy's server list
   ~/.chrondb/                  a library the proxy itself downloads on its first start (94 MB on Linux)
   ~/.claude.json               your global Claude Code config (backed up before every change)
   autostart entry              Startup folder (Windows) / LaunchAgent (macOS) / systemd user unit (Linux)
-Nothing changes without --apply. Every command prints what it will do first.
+Install, move, autostart and restore are dry runs without --apply.
 
   python mcp_hub.py status                     binary, proxy running?, servers behind the hub
   python mcp_hub.py plan                       your global MCP servers + 30-day usage + recommendation
@@ -28,6 +28,7 @@ Windows note: releases up to v0.7.0 could not spawn npx/uvx (.cmd shims). The fi
 upstream on 2026-11-09; use a release newer than that (install picks the newest release,
 pre-releases included, on Windows).
 """
+import errno
 import hashlib
 import http.client
 import json
@@ -39,6 +40,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -52,6 +54,7 @@ BIN = os.path.join(PROXY_DIR, "mcp.exe" if os.name == "nt" else "mcp")
 SERVERS = os.path.join(HOME, ".config", "mcp", "servers.json")
 CLAUDE_JSON = os.path.join(HOME, ".claude.json")
 REMOVED = os.path.join(PROXY_DIR, "removed-servers.json")
+LOCK = os.path.join(PROXY_DIR, "config.lock")
 LOGFILE = os.path.join(PROXY_DIR, "serve.log")
 DEFAULT_PORT = 8765
 REPO = "avelino/mcp"
@@ -183,15 +186,127 @@ def plan():
 
 def backup(path):
     if os.path.exists(path):
-        b = path + time.strftime(".bak-hub-%Y%m%d-%H%M%S")
-        shutil.copy2(path, b)
+        prefix = os.path.basename(path) + time.strftime(".bak-hub-%Y%m%d-%H%M%S-")
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False, prefix=prefix) as f:
+            with open(path, "rb") as src:
+                shutil.copyfileobj(src, f)
+        return f.name
+
+
+def read_config(path):
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+        obj = json.loads(raw.decode("utf-8-sig"))
+        if not isinstance(obj, dict) or not isinstance(obj.get("mcpServers") or {}, dict):
+            raise ValueError("expected a JSON object, with an object under mcpServers")
+        return obj, raw
+    except FileNotFoundError:
+        return {}, b""
+    except (OSError, ValueError) as e:
+        raise SystemExit("cannot read %s: %s" % (path, e)) from e
+
+
+def replace_file(path, data):
+    # A short write must not truncate the only undo record.
+    path = os.path.realpath(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    f = tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False, prefix=os.path.basename(path) + ".tmp-hub-")
+    try:
+        with f:
+            f.write(data)
+        for left in range(9, -1, -1):
+            try:
+                return os.replace(f.name, path)
+            except PermissionError:      # Windows: another program has the file open, often just for a moment
+                if not left:
+                    raise
+                time.sleep(0.2)
+    except BaseException as e:      # Ctrl-C too: this is a full copy of the config
+        os.unlink(f.name)
+        if not isinstance(e, OSError):
+            raise
+        if e.errno != errno.EBUSY:
+            raise SystemExit("cannot write %s: %s. Close Claude Code and run this again." % (path, e)) from e
+        with open(path, "wb") as dst:      # a file mounted on its own (containers) cannot be replaced
+            dst.write(data)
+
+
+def load():
+    cj, raw = read_config(CLAUDE_JSON)
+    state, undo = read_config(REMOVED)
+    servers, proxy = read_config(SERVERS)
+    if state.get("version") != 1:      # older versions saved just the server definitions
+        state = {"version": 1, "removed": state}
+        hub = (cj.get("mcpServers") or {}).get("hub")
+        if state["removed"] and isinstance(hub, dict) and re.match(r"http://127\.0\.0\.1:\d+/mcp/sse$", hub.get("url") or ""):
+            state["hub"] = hub      # they never recorded their own entry: without this, move would refuse it
+        elif not state["removed"] and raw:
+            state["original"] = raw.decode("utf-8")
+    elif state.get("expected") != hashlib.sha256(raw).hexdigest():
+        # Even a later move or partial restore must not forget an intervening edit.
+        if state.get("original") != raw.decode("utf-8"):
+            state.pop("original", None)
+    return cj, state, servers, (raw, undo, proxy)
+
+
+def with_restored(current, previous, names):
+    # Insert only missing names, keeping the user's current order for everything else.
+    result = list(current)
+    for i, name in enumerate(previous):
+        if name in names and name not in result:
+            index = next((result.index(x) + 1 for x in reversed(previous[:i]) if x in result), 0)
+            result.insert(index, name)
+    return result
+
+
+def projects(cj):
+    """The projects whose disabled list we can read; anything else is left as it is."""
+    found = cj.get("projects")
+    return {k: v for k, v in found.items() if isinstance(v, dict)
+            and isinstance(v.get("disabledMcpServers") or [], list)} if isinstance(found, dict) else {}
+
+
+def encode(obj):
+    try:
+        return json.dumps(obj, indent=2, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:      # half an emoji is valid JSON as an escape, but has no UTF-8 form
+        return json.dumps(obj, indent=2).encode("utf-8")
+
+
+def save(before, data, servers, state, restoring=False):
+    # Lock a separate file: replacing any of the three files would release its name.
+    os.makedirs(PROXY_DIR, exist_ok=True)
+    with open(LOCK, "a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            raise SystemExit("cannot lock MCP hub config: %s" % e) from e
+        if before != tuple(read_config(p)[1] for p in (CLAUDE_JSON, REMOVED, SERVERS)):
+            raise SystemExit("MCP hub config changed; try again")
+        b = backup(CLAUDE_JSON)
+        backup(SERVERS)
+        state["expected"] = hashlib.sha256(data).hexdigest()
+        # Keep a direct copy until both proxy files exist, and restore it before cleanup.
+        if restoring:
+            replace_file(CLAUDE_JSON, data)
+        replace_file(SERVERS, encode(servers))
+        replace_file(REMOVED, encode({} if restoring and not state["removed"] else state))
+        if not restoring:
+            replace_file(CLAUDE_JSON, data)
         return b
-    return None
 
 
 def move(names, apply, port=None):
-    cj = lib.read_json(CLAUDE_JSON)
+    cj, state, servers, before = load()
     g = cj.get("mcpServers") or {}
+    if "hub" in names or ("hub" in g and ("hub" not in state or g["hub"] != state["hub"])):
+        raise SystemExit("cannot move: 'hub' is already in use in ~/.claude.json")
     missing = [n for n in names if n not in g]
     if missing:
         raise SystemExit("not in ~/.claude.json global mcpServers: %s" % ", ".join(missing))
@@ -209,24 +324,22 @@ def move(names, apply, port=None):
         return 0
     where = "127.0.0.1:%s" % port if port else addr()
     ours = proxy_pids()      # somebody else's proxy on the old port is not ours to restart
-    b = backup(CLAUDE_JSON)
-    backup(SERVERS)
-    servers = lib.read_json(SERVERS)
-    removed = lib.read_json(REMOVED)
+    removed = state["removed"]
+    state["order"] = with_restored(g, state.get("order", []), removed)
+    disabled = state.setdefault("disabled", {})
+    for project, pv in projects(cj).items():
+        old = pv.get("disabledMcpServers") or []
+        if project in disabled or any(n in old for n in names):
+            disabled[project] = with_restored(old, disabled.get(project, []), removed)
+        if any(n in old for n in names):
+            pv["disabledMcpServers"] = [x for x in old if x not in names]
     for n in names:
         entry = g.pop(n)
         removed[n] = entry
         servers.setdefault("mcpServers", {})[n] = dict(entry, idle_timeout="adaptive")
-    g["hub"] = {"type": "sse", "url": "http://%s/mcp/sse" % where}
+    state["hub"] = g["hub"] = {"type": "sse", "url": "http://%s/mcp/sse" % where}
     cj["mcpServers"] = g
-    for pv in (cj.get("projects") or {}).values():      # a disabled-list entry for a moved server is now stale
-        if pv.get("disabledMcpServers"):
-            pv["disabledMcpServers"] = [x for x in pv["disabledMcpServers"] if x not in names]
-    os.makedirs(PROXY_DIR, exist_ok=True)
-    lib.write_json(SERVERS, servers)
-    lib.write_json(REMOVED, removed)
-    with open(CLAUDE_JSON, "w", encoding="utf-8") as f:
-        json.dump(cj, f, indent=2, ensure_ascii=False)
+    b = save(before, encode(cj), servers, state)
     print("done. backup of ~/.claude.json: %s\nNext: `mcp_hub.py %s`, then restart Claude Code."
           % (b, "restart" if ours else "start"))
     if port and os.path.exists(autostart_target()):
@@ -235,28 +348,34 @@ def move(names, apply, port=None):
 
 
 def restore(names, apply):
-    removed = lib.read_json(REMOVED)
+    cj, state, servers, before = load()
+    removed = state["removed"]
+    port_only = not names and not removed and "hub" in state
     names = names or sorted(removed)
     names = [n for n in names if n in removed]
-    if not names:
+    if not names and not port_only:
         print("nothing to restore")
         return 0
-    print("will move back to ~/.claude.json: %s" % ", ".join(names))
+    print("will remove the hub entry" if port_only else "will move back to ~/.claude.json: %s" % ", ".join(names))
     if not apply:
         print("(dry run - add --apply)")
         return 0
-    b = backup(CLAUDE_JSON)
-    cj = lib.read_json(CLAUDE_JSON)
-    servers = lib.read_json(SERVERS)
+    g = cj.get("mcpServers") or {}
+    order = with_restored(g, state.get("order", []), names)
     for n in names:
-        cj.setdefault("mcpServers", {})[n] = removed.pop(n)
+        g.setdefault(n, removed.pop(n))
         (servers.get("mcpServers") or {}).pop(n, None)
-    if not (servers.get("mcpServers") or {}):
-        (cj.get("mcpServers") or {}).pop("hub", None)
-    lib.write_json(SERVERS, servers)
-    lib.write_json(REMOVED, removed)
-    with open(CLAUDE_JSON, "w", encoding="utf-8") as f:
-        json.dump(cj, f, indent=2, ensure_ascii=False)
+    for project, old in state.get("disabled", {}).items():
+        pv = projects(cj).get(project)
+        if pv is not None and any(n in old for n in names):
+            pv["disabledMcpServers"] = with_restored(pv.get("disabledMcpServers") or [], old, names)
+    hub = state.get("hub") or {"type": "sse", "url": "http://%s/mcp/sse" % addr()}
+    if not servers.get("mcpServers") and g.get("hub") == hub:
+        g.pop("hub", None)
+    cj["mcpServers"] = {n: g[n] for n in order if n in g}
+    cj["mcpServers"].update(g)      # legacy records have no order
+    data = state["original"].encode("utf-8") if not removed and "original" in state else encode(cj)
+    b = save(before, data, servers, state, restoring=True)
     print("restored. backup: %s. Restart Claude Code." % b)
     return 0
 

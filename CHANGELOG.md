@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **MCP hub:** Undo restores disabled servers and, without intervening edits, the exact original config.
+  `move` refuses when you already have a server of your own named `hub`.
 - **Work log:** use `recap --project NAME` to filter by project before applying the record limit.
 - **Daily log:** compaction and session end update the same session entry. Sessions that cross midnight
   stay on their start date, and a failed model refresh keeps the previous summary.

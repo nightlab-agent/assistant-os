@@ -1645,9 +1645,20 @@ class TestMcpHub(Base):
 
     def setUp(self):
         self.home = tempfile.mkdtemp(dir=self.tmp)
+        self.hub_env = dict(self.env(), HOME=self.home, USERPROFILE=self.home, APPDATA=self.home)
+        code = ("import sys, json; sys.path.insert(0, sys.argv[1]); import mcp_hub as h; "
+                "paths = [v for k, v in vars(h).items() if k.isupper() and k != 'REPO' and isinstance(v, str)]; "
+                "print(json.dumps(paths + [h.autostart_target()]))")
+        paths = subprocess.check_output([PY, "-c", code, self.path(".claude", "scripts")],
+                                        cwd=self.root, env=self.hub_env, timeout=60)
+        home = os.path.realpath(self.home)
+        for path in json.loads(paths):
+            self.assertEqual(os.path.commonpath([home, os.path.realpath(path)]), home, path)
+        self.config = Path(self.home, ".claude.json")
         self.put(".claude.json", {"mcpServers": {"one": {"command": "x"}, "two": {"command": "y"}}, "keep": 1})
 
     def put(self, rel, data):
+        os.makedirs(os.path.dirname(os.path.join(self.home, rel)), exist_ok=True)
         with open(os.path.join(self.home, rel), "w", encoding="utf-8") as f:
             json.dump(data, f)
 
@@ -1656,9 +1667,129 @@ class TestMcpHub(Base):
             return json.load(f)
 
     def hub(self, *args):
-        env = dict(self.env(), HOME=self.home, USERPROFILE=self.home, APPDATA=self.home)
-        r = self.run_script("mcp_hub.py", args, env=env)
+        r = self.run_script("mcp_hub.py", args, env=self.hub_env)
         return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
+
+    def snapshot(self):
+        return {p: (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                for p in Path(self.home).rglob("*")}
+
+    def test_move_and_restore_dry_runs_and_exact_bytes(self):
+        original = b'{\r\n "mcpServers": {"one":{"command":"x"}, "two":{"command":"y"}}\r\n}\r\n'
+        self.config.write_bytes(original)
+        for args in (("move", "one"), ("restore",)):
+            before = self.snapshot()
+            rc, out = self.hub(*args)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("dry run", out)
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(self.hub(*args, "--apply")[0], 0)
+            if args[0] == "move":
+                self.assertNotIn("one", self.get(".claude.json")["mcpServers"])
+        self.assertEqual(self.config.read_bytes(), original)
+
+    def test_restore_preserves_disabled_servers_and_later_edits(self):
+        cj = self.get(".claude.json")
+        cj["projects"] = {"p": {"disabledMcpServers": ["two", "one"]}}
+        self.put(".claude.json", cj)
+        self.assertEqual(self.hub("move", "one", "--apply")[0], 0)
+        moved = self.get(".claude.json")
+        moved["projects"]["p"]["disabledMcpServers"].append("new")
+        moved["keep"] = 2
+        self.put(".claude.json", moved)
+        self.assertEqual(self.hub("move", "two", "--apply")[0], 0)
+        self.assertEqual(self.hub("restore", "--apply")[0], 0)
+        restored = self.get(".claude.json")
+        self.assertEqual(restored["projects"]["p"]["disabledMcpServers"], ["two", "one", "new"])
+        self.assertEqual(list(restored["mcpServers"]), ["one", "two"])
+        self.assertEqual(restored["keep"], 2)
+
+    def test_move_refuses_existing_hub(self):
+        cj = self.get(".claude.json")
+        cj["mcpServers"]["hub"] = {"command": "mine"}
+        self.put(".claude.json", cj)
+        before = self.snapshot()
+        rc, out = self.hub("move", "one", "--apply")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("hub", out)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_hub_set_up_by_an_older_version_still_moves_and_restores(self):
+        hub = {"type": "sse", "url": "http://127.0.0.1:8765/mcp/sse"}
+        self.put(".claude.json", {"mcpServers": {"two": {"command": "y"}, "hub": hub}})
+        self.put(os.path.join(".mcp-proxy", "removed-servers.json"), {"one": {"command": "x"}})
+        self.put(os.path.join(".config", "mcp", "servers.json"), {"mcpServers": {"one": {"command": "x"}}})
+        rc, out = self.hub("move", "two", "--port", "9001", "--apply")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.hub("restore", "--apply")[0], 0)
+        self.assertEqual(self.get(".claude.json")["mcpServers"], {"one": {"command": "x"}, "two": {"command": "y"}})
+
+    def test_restore_leaves_a_hub_it_never_wrote(self):
+        self.put(".claude.json", {"mcpServers": {"hub": {"type": "sse", "url": "http://127.0.0.1:9000/mcp/sse"}}})
+        before = self.snapshot()
+        rc, out = self.hub("restore", "--apply")
+        self.assertEqual((rc, self.snapshot()), (0, before), out)
+
+    def test_restore_copes_with_what_the_config_may_hold(self):
+        self.assertEqual(self.hub("move", "one", "--apply")[0], 0)
+        cj = self.get(".claude.json")
+        cj["projects"] = {"list": [], "none": None, "text": {"disabledMcpServers": "one"}, "cut": "\ud83d"}
+        self.put(".claude.json", cj)
+        for args in (("move", "two"), ("restore",)):
+            rc, out = self.hub(*args, "--apply")
+            self.assertEqual(rc, 0, out)
+        restored = self.get(".claude.json")
+        self.assertEqual(restored["projects"], cj["projects"])
+        self.assertEqual(list(restored["mcpServers"]), ["one", "two"])
+
+    def test_a_config_that_cannot_be_replaced(self):
+        original = self.config.read_bytes()
+        code = ("import errno, os, sys; sys.path.insert(0, sys.argv[1]); import mcp_hub as h; real = os.replace\n"
+                "def no(a, b):\n"
+                "    if b != os.path.realpath(h.CLAUDE_JSON): return real(a, b)\n"
+                "    raise OSError(getattr(errno, sys.argv[2]), 'no', b)\n"
+                "h.os.replace = no; h.time.sleep = lambda s: None; sys.exit(h.move(['one'], True))")
+        for name, written in (("EACCES", False), ("EBUSY", True)):
+            with self.subTest(error=name):
+                r = subprocess.run([PY, "-c", code, self.path(".claude", "scripts"), name], stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, cwd=self.root, env=self.hub_env, timeout=60)
+                self.assertNotIn(b"Traceback", r.stdout)
+                self.assertEqual(r.returncode == 0, written, r.stdout)
+                self.assertEqual(self.config.read_bytes() != original, written)
+                self.assertEqual([p for p in Path(self.home).rglob("*.tmp-hub-*")], [])
+        self.assertEqual(self.hub("restore", "--apply")[0], 0)
+        self.assertEqual(self.config.read_bytes(), original)
+
+    def test_backups_in_the_same_second(self):
+        original = self.config.read_bytes()
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import mcp_hub as h; "
+                "h.time.strftime = lambda fmt: '.bak-hub-fixed'; "
+                "sys.exit(h.move(['one'], True) or h.restore([], True))")
+        subprocess.check_output([PY, "-c", code, self.path(".claude", "scripts")],
+                                cwd=self.root, env=self.hub_env, timeout=60)
+        backups = list(Path(self.home).glob(".claude.json.bak-hub-*"))
+        self.assertEqual(len(backups), 2)
+        self.assertIn(original, [p.read_bytes() for p in backups])
+
+    def test_invalid_config_refuses_move_and_restore(self):
+        self.assertEqual(self.hub("move", "one", "--apply")[0], 0)
+        for args in (("move", "--port", "9001"), ("restore",)):
+            with self.subTest(args=args):
+                self.config.write_bytes(b"{")
+                before = self.snapshot()
+                rc, out = self.hub(*args, "--apply")
+                self.assertNotEqual(rc, 0)
+                self.assertIn(".claude.json", out)
+                self.assertNotIn("Traceback", out)
+                self.assertEqual(self.snapshot(), before)
+
+    def test_partial_restore_then_rest(self):
+        original = self.config.read_bytes()
+        self.assertEqual(self.hub("move", "one", "two", "--apply")[0], 0)
+        self.assertEqual(self.hub("restore", "one", "--apply")[0], 0)
+        self.assertEqual(set(self.get(".claude.json")["mcpServers"]), {"one", "hub"})
+        self.assertEqual(self.hub("restore", "--apply")[0], 0)
+        self.assertEqual(self.config.read_bytes(), original)
 
     def serve(self, body):
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -1676,6 +1807,7 @@ class TestMcpHub(Base):
         return str(srv.server_address[1])
 
     def test_move_on_another_port_and_restore(self):
+        original = self.config.read_bytes()
         rc, out = self.hub("move", "one", "--port", "18999", "--apply")
         self.assertEqual(rc, 0, out)
         cj = self.get(".claude.json")
@@ -1687,6 +1819,7 @@ class TestMcpHub(Base):
         self.assertEqual(self.hub("restore", "--apply")[0], 0)
         self.assertEqual(self.get(".claude.json"),
                          {"mcpServers": {"one": {"command": "x"}, "two": {"command": "y"}}, "keep": 1})
+        self.assertEqual(self.config.read_bytes(), original)
 
     def test_move_says_restart_only_when_our_own_proxy_runs(self):
         foreign = self.serve(b'{"backends_configured": 3}')      # a proxy, but not started from our folder
