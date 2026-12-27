@@ -97,7 +97,8 @@ SCAN_SECONDS = 3.5          # for all git calls and reads together: the hook is 
 
 
 def commit_scans(cmd, cwd):
-    """What to read for each commit in the command: (folder, tracked changes too, untracked too)."""
+    """What to read for each commit in the command: (folder, tracked changes too, untracked too, git options).
+    The options are None when no commit could be read from the command: then it is a guess."""
     quoted = []
 
     def hide(m):
@@ -111,6 +112,9 @@ def commit_scans(cmd, cwd):
         m = re.match(r"QUOTED(\d+)$", word)
         path = os.path.join(base, os.path.expanduser(quoted[int(m.group(1))] if m else word.rstrip(")")))
         return path if os.path.isdir(path) else base
+
+    def plain(options):
+        return re.sub(r"QUOTED(\d+)", lambda m: "".join(quoted[int(m.group(1)):][:1]), options)
 
     text = QUOTED_OR_COMMENT.sub(hide, HEREDOC_BODY.sub(r"\1", cmd))
     text = re.sub(r"[\\`]\r?\n", " ", text)              # a continued line is one command
@@ -130,8 +134,8 @@ def commit_scans(cmd, cwd):
         where = cwd
         for word in GIT_FOLDER.findall(m.group(1)):
             where = folder(where, word)
-        scans.append((where, staged or bool(COMMIT_ALL.search(m.group(3))), staged))
-    return scans or [(cwd, False, False)]
+        scans.append((where, staged or bool(COMMIT_ALL.search(m.group(3))), staged, plain(m.group(1))))
+    return scans or [(cwd, False, False, None)]
 
 
 def git_out(args, cwd, deadline):
@@ -181,12 +185,40 @@ def secret_in_staged(data, guard):
         return False
     deadline = time.time() + SCAN_SECONDS
     try:
-        for cwd, changed, untracked in commit_scans(cmd, data.get("cwd") or lib.ROOT):
+        for cwd, changed, untracked, _ in commit_scans(cmd, data.get("cwd") or lib.ROOT):
             # Index and working tree apart, not `diff HEAD`: that fails before the first commit.
             if (diff_has_secret(cwd, deadline, "--cached")
                     or changed and diff_has_secret(cwd, deadline)
                     or untracked and untracked_has_secret(cwd, deadline)):
                 return True
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return False
+
+
+EMAIL_OPTION = re.compile(r"\s-c\s+user\.email=(\S*)", re.I)
+# The command sets the address itself: what `git config` says now is not what the commit will use.
+EMAIL_SET = re.compile(r"\bconfig\b[^;&|\n]*\buser\.email[ \t]+[^\s;&|<>-]|\bGIT_(?:AUTHOR|COMMITTER)_EMAIL\b", re.I)
+IDENTITY_SECONDS = 1        # comes on top of SCAN_SECONDS, and the hook is killed after 5 s
+
+
+def git_identity(data, guard):
+    """On `git commit`: both addresses, when the repository's user.email is not the configured `git_email`."""
+    cmd = (data.get("tool_input") or {}).get("command") or ""
+    expected = lib.config().get("git_email")
+    if not isinstance(expected, str) or not expected.strip() or not COMMIT_RE.search(cmd) or EMAIL_SET.search(cmd):
+        return False
+    expected = expected.strip()
+    deadline = time.time() + IDENTITY_SECONDS
+    try:
+        for cwd, _, _, options in commit_scans(cmd, data.get("cwd") or lib.ROOT):
+            if options is None:
+                continue
+            given = EMAIL_OPTION.findall(options)       # `git -c user.email=...` wins over the config
+            actual = given[-1] if given else \
+                git_out(["config", "user.email"], cwd, deadline).decode("utf-8", "replace").strip()
+            if "$" not in actual and actual.lower() != expected.lower():
+                return "user.email is %s, git_email is %s." % (actual or "not set", expected)
     except (OSError, subprocess.TimeoutExpired):
         pass
     return False
@@ -258,7 +290,7 @@ def mcp_add(data, guard):
 
 
 BUILTINS = {"heredoc_python_write": heredoc_python_write, "secret_in_staged": secret_in_staged,
-            "mcp_add": mcp_add, "recursive_delete": recursive_delete}
+            "mcp_add": mcp_add, "recursive_delete": recursive_delete, "git_identity": git_identity}
 
 
 # ---------------------------------------------------------------- engine
@@ -274,12 +306,13 @@ def guards(event):
 
 
 def matches(g, data):
+    """Truthy when the guard applies. A builtin may return a text: it is added to the guard's message."""
     tools = g.get("tools")
     if tools and data.get("tool_name") not in tools:
         return False
     if g.get("builtin"):
         fn = BUILTINS.get(g["builtin"])
-        return bool(fn and fn(data, g))
+        return fn(data, g) if fn else False
     text = str((data.get("tool_input") or {}).get(g.get("field", "command")) or "")
     if not text or not g.get("pattern"):
         return False
@@ -331,10 +364,12 @@ def decide(event, data):
         if g.get("quiet_if_command") and re.search(g["quiet_if_command"], cmd):
             touch_quiet(g, data)      # e.g. the work log was just written: stay quiet for a while
             continue
-        if not matches(g, data):
+        found = matches(g, data)
+        if not found:
             continue
         action = g.get("action", "remind")
-        msg = "guard[%s]: %s" % (g["id"], g.get("message", ""))
+        message = g.get("message", "") + (" " + found if isinstance(found, str) else "")
+        msg = "guard[%s]: %s" % (g["id"], message)
         if action == "deny" and event == "pre":
             log_recurrence(g, data)
             return hook_event, None, {"permissionDecision": "deny", "permissionDecisionReason": msg}
@@ -343,7 +378,7 @@ def decide(event, data):
             continue
         if not is_quiet(g, data):
             touch_quiet(g, data)
-            reminders.append(g.get("message", ""))
+            reminders.append(message)
     if ask:
         log_recurrence(ask[0], data)
         return hook_event, None, {"permissionDecision": "ask", "permissionDecisionReason": ask[1]}

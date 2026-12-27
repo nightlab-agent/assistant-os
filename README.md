@@ -150,6 +150,7 @@ report` lists lessons that recur, mislead, never help, or could become a script.
 | `git push --force` | ask |
 | `git reset --hard`, `git clean -f`, `git checkout -- …` | ask |
 | recursive delete outside build/cache folders | ask |
+| `git commit` with another `user.email` than your `git_email` | reminder |
 | a commit without a work-log record | reminder |
 
 A guard is a regex on the command or file path (or a small Python function) with an action:
@@ -233,6 +234,8 @@ backed up first.
 
 - **Guards:** `.claude/guards.json`. Test one with
   `python .claude/scripts/guard.py test --tool Bash --command "…"`.
+- **Git identity:** set `git_email` in `.claude/installed.json` (or `setup.py init --git-email`) and a
+  commit from another address gets a warning that shows both. Without it nothing is checked.
 - **Budgets and limits:** `.claude/installed.json` (`budgets`, `archive_limits`, `recall.stem`,
   `scorecard_targets`). The `doctor` skill lists them.
 - **Your own hooks:** `.claude/hooks.local.json`, then `setup.py apply`.

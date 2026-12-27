@@ -2,6 +2,7 @@
 
   python setup.py status                     what is installed, which modules exist (JSON)
   python setup.py init --assistant NAME --user NAME [--language English] [--modules a,b,c]
+                       [--git-email you@example.com]
                        [--layout flat|numbered]
                        [--detach]            first install: memory skeleton, CLAUDE.md, hooks
   python setup.py enable <module> [...]      turn modules on
@@ -321,6 +322,9 @@ def init(argv):
     cfg["assistant_name"] = lib.arg(argv, "--assistant", old.get("assistant_name") or "Assistant")
     cfg["user_name"] = lib.arg(argv, "--user", old.get("user_name") or "the user")
     cfg["language"] = lib.arg(argv, "--language", old.get("language") or "English")
+    git_email = lib.arg(argv, "--git-email")        # optional: the git-identity guard compares with it
+    if git_email:
+        cfg["git_email"] = git_email
     mods = lib.arg(argv, "--modules")
     if mods is not None:
         unknown = [m for m in mods.split(",") if m.strip() and m.strip() not in registry()]

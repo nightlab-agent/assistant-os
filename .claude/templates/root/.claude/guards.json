@@ -20,6 +20,14 @@
       "message": "The changes to commit look like they contain a secret (key, token or password). Unstage that file or remove the value, then commit. With `git add` in the same command every changed file counts: run `git add` first and commit in a separate command. Report the KIND of secret to the user, never the value."
     },
     {
+      "id": "git-identity",
+      "event": "pre",
+      "tools": ["Bash", "PowerShell"],
+      "builtin": "git_identity",
+      "action": "remind",
+      "message": "[Git identity] This commit uses another email than the one in `.claude/installed.json`. Tell the user, and fix it before you push: later it means rewriting history."
+    },
+    {
       "id": "force-push",
       "event": "pre",
       "tools": ["Bash", "PowerShell"],

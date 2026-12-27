@@ -751,6 +751,10 @@ class TestGuards(Base):
         for cmd in ('cd "other repo" && git commit -am x', 'git -C "other repo" commit -am x'):
             self.assertIsNone(decision(cmd), cmd)
         self.assertEqual(decision("cd .. && git commit -am x", "sub"), "deny")
+        git("add", "leak.py")
+        for cmd in ("(cd .. && git commit)", "cd .. && bash -c 'git commit -m x'"):
+            self.assertEqual(decision(cmd, "other repo"), "deny", cmd)
+        git("reset", "-q")
         git("config", "diff.relative", "true")
         self.assertEqual(decision("git commit -am x", "sub"), "deny")
         self.assertEqual(decision("git -C .. commit -am x", "other repo"), "deny")
@@ -762,6 +766,31 @@ class TestGuards(Base):
         put(".gitignore", b"local.env\n")
         put("local.env", fake)
         self.assertIsNone(decision("git add -A && git commit -m x"))    # binary, too large, ignored
+
+    def test_commit_with_another_git_email_warns(self):
+        def warning(command):
+            out, _ = self.hook("guard.py", ["pre"], {"session_id": "d1d1d1d1", "tool_name": "Bash", "cwd": repo,
+                                                     "tool_input": {"command": command}})
+            self.assertNotIn("permissionDecision", out, command)            # it warns, it never blocks
+            return out.get("additionalContext", "")
+
+        repo = tempfile.mkdtemp(prefix="guard-identity-")
+        self.addCleanup(shutil.rmtree, repo, True)
+        for folder, email in ((repo, "work@example.com"), (os.path.join(repo, "my blog"), "Me@example.com")):
+            subprocess.run(["git", "init", "-q", folder], check=True)
+            subprocess.run(["git", "config", "user.email", email], cwd=folder, check=True)
+        before = self.read(".claude", "installed.json")
+        self.addCleanup(self.write, ".claude/installed.json", before)
+
+        self.assertEqual(warning("git commit -m x"), "")                    # no git_email: no check
+        self.write(".claude/installed.json", json.dumps(dict(json.loads(before), git_email="me@example.com")))
+        for cmd in ("git commit -m x", "git add -A && git commit -am 'x'", "git -c user.email=a@example.com commit -m x"):
+            self.assertIn("git_email is me@example.com", warning(cmd), cmd)
+        self.assertIn("user.email is work@example.com", warning("git commit -m x"))
+        for cmd in ('cd "my blog" && git commit -m x', 'git -C "my blog" commit -m x', "git status", "git commit --dry-run",
+                    "git log --grep commit", 'git -c "user.email=me@example.com" commit -m x', "echo 'git commit'",
+                    "git config user.email me@example.com && git commit -m x"):
+            self.assertEqual(warning(cmd), "", cmd)
 
     def test_commit_reminder_is_quiet_after_work_log(self):
         out = self.decide("git commit -m x", event="post", sid="a0a0a0a0")

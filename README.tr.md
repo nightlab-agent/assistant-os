@@ -135,11 +135,14 @@ dersleri listeler.
 | `git push --force` | sorar |
 | `git reset --hard`, `git clean -f`, `git checkout -- …` | sorar |
 | Derleme/önbellek klasörleri dışında özyinelemeli silme | sorar |
+| `user.email` değeri `git_email` ayarından farklıyken `git commit` | hatırlatır |
 | İş kaydı olmadan commit | hatırlatır |
 
 Bekçi, komut ya da dosya yolu üzerinde bir düzenli ifade (ya da küçük bir Python fonksiyonu) ve
 bir eylemdir: `deny`, `ask`, `remind`. Bir ders `recurred` hükmü alınca sıradaki adım onu
 bekçiye çevirmektir; hataları durduran döngü budur. Her engel de tekrar olarak kaydedilir.
+`.claude/installed.json` içinde `git_email` ayarlıysa (ya da `setup.py init --git-email`), başka bir
+adresle yapılan commit iki adresi de gösteren bir uyarı alır; ayar yoksa hiçbir şey denetlenmez.
 Bekçi araç çağrısını çökertmez: bozuk `guards.json` oturumu kilitlemez, yalnız bekçisiz bırakır.
 
 **Makine manifesti.** `machine.py setup` bu makinede hangi araçların olduğunu ölçer. Oturum
