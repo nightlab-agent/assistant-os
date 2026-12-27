@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -1035,7 +1036,8 @@ class TestBrainWeb(Base):
 
             def log_message(self, *a):
                 pass
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Other)
+        srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Other)   # HTTPServer would look up a name
+        srv.daemon_threads = True
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
@@ -1117,8 +1119,24 @@ class TestBrainWeb(Base):
             self.assertNotIn(state["token"].encode(), body)
             self.assertIn("stopped", self.web("stop"))
             with self.assertRaises(OSError):
-                self.get(port, "127.0.0.1", "/ping")
+                for _ in range(50):     # the process gets the signal; it may take a moment to end
+                    self.get(port, "127.0.0.1", "/ping")
+                    time.sleep(0.1)
         self.assertNotEqual(tokens[0], tokens[1])
+
+    def test_the_server_starts_without_looking_up_a_name(self):
+        """Where that lookup is slow, the server started later than `open` waits. Here it ends the server."""
+        patch = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, patch, True)
+        with open(os.path.join(patch, "sitecustomize.py"), "w", encoding="utf-8") as f:
+            f.write("import os, socket\nsocket.getfqdn = lambda name='': os._exit(3)\n")
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        self.addCleanup(self.web, "stop")
+        r = self.run_script("brain_web.py", ["open", "--no-browser", "--port", str(port)],
+                            env=dict(self.env(), PYTHONPATH=patch))
+        self.assertIn(b"http://127.0.0.1:%d/" % port, r.stdout)
 
     def test_open_does_not_take_another_program_for_the_server(self):
         port = self.other_server(b"ok")

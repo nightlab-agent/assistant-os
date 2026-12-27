@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import socket
+import socketserver
 import sys
 import urllib.parse
 import webbrowser
@@ -184,6 +185,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class Server(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        """HTTPServer looks up the name of 127.0.0.1 before it listens. Where that lookup is slow it takes longer
+        than `open` waits, and nothing here uses the name."""
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 SLOW = "no answer in time"
 OLD_SERVER = ("port %s answers like a server from an older version, which cannot be told from another program. "
               "If process %s is that server, end it yourself.")
@@ -223,7 +232,7 @@ def main(argv):
     cmd = argv[0] if argv else "open"
     port = int(lib.arg(argv, "--port", (lib.read_json(PID_FILE).get("port") or 8787)))
     if cmd == "serve":
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        srv = Server(("127.0.0.1", port), Handler)
         srv.run_id = secrets.token_hex(16)
         lib.write_json(PID_FILE, {"pid": os.getpid(), "port": port, "token": srv.run_id})
         try:
