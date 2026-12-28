@@ -32,3 +32,6 @@ jobs:
 
       - name: Run test suite
         run: python .claude/tests/test_system.py
+
+      - name: Run doctor link tests
+        run: python .claude/tests/test_doctor_links.py

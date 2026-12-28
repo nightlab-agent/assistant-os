@@ -751,6 +751,10 @@ class TestGuards(Base):
         for cmd in ('cd "other repo" && git commit -am x', 'git -C "other repo" commit -am x'):
             self.assertIsNone(decision(cmd), cmd)
         self.assertEqual(decision("cd .. && git commit -am x", "sub"), "deny")
+        git("add", "leak.py")
+        for cmd in ("(cd .. && git commit)", "cd .. && bash -c 'git commit -m x'"):
+            self.assertEqual(decision(cmd, "other repo"), "deny", cmd)
+        git("reset", "-q")
         git("config", "diff.relative", "true")
         self.assertEqual(decision("git commit -am x", "sub"), "deny")
         self.assertEqual(decision("git -C .. commit -am x", "other repo"), "deny")
@@ -762,6 +766,31 @@ class TestGuards(Base):
         put(".gitignore", b"local.env\n")
         put("local.env", fake)
         self.assertIsNone(decision("git add -A && git commit -m x"))    # binary, too large, ignored
+
+    def test_commit_with_another_git_email_warns(self):
+        def warning(command):
+            out, _ = self.hook("guard.py", ["pre"], {"session_id": "d1d1d1d1", "tool_name": "Bash", "cwd": repo,
+                                                     "tool_input": {"command": command}})
+            self.assertNotIn("permissionDecision", out, command)            # it warns, it never blocks
+            return out.get("additionalContext", "")
+
+        repo = tempfile.mkdtemp(prefix="guard-identity-")
+        self.addCleanup(shutil.rmtree, repo, True)
+        for folder, email in ((repo, "work@example.com"), (os.path.join(repo, "my blog"), "Me@example.com")):
+            subprocess.run(["git", "init", "-q", folder], check=True)
+            subprocess.run(["git", "config", "user.email", email], cwd=folder, check=True)
+        before = self.read(".claude", "installed.json")
+        self.addCleanup(self.write, ".claude/installed.json", before)
+
+        self.assertEqual(warning("git commit -m x"), "")                    # no git_email: no check
+        self.write(".claude/installed.json", json.dumps(dict(json.loads(before), git_email="me@example.com")))
+        for cmd in ("git commit -m x", "git add -A && git commit -am 'x'", "git -c user.email=a@example.com commit -m x"):
+            self.assertIn("git_email is me@example.com", warning(cmd), cmd)
+        self.assertIn("user.email is work@example.com", warning("git commit -m x"))
+        for cmd in ('cd "my blog" && git commit -m x', 'git -C "my blog" commit -m x', "git status", "git commit --dry-run",
+                    "git log --grep commit", 'git -c "user.email=me@example.com" commit -m x', "echo 'git commit'",
+                    "git config user.email me@example.com && git commit -m x"):
+            self.assertEqual(warning(cmd), "", cmd)
 
     def test_commit_reminder_is_quiet_after_work_log(self):
         out = self.decide("git commit -m x", event="post", sid="a0a0a0a0")
@@ -1168,6 +1197,36 @@ class TestBrainWeb(Base):
         out = self.web("open", "--no-browser")
         self.assertIn("older version", out)
         self.assertIn("process 4242", out)
+
+    def test_private_notes_stay_out_of_the_web_view(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        self.web("open", "--no-browser", "--port", str(port))
+        self.addCleanup(self.web, "stop")
+
+        def page(tab):
+            status, body = self.get(port, "127.0.0.1", "/?tab=" + tab)
+            self.assertEqual(status, 200)
+            return body.decode("utf-8").split("<main>")[1].split("</main>")[0]
+
+        self.addCleanup(self.write, "memory/Last-Session.md", self.read("memory/Last-Session.md"))
+        self.write("memory/Last-Session.md", "---\nvisibility: PRIVATE\n---\nBRIDGE-CANARY\n")
+        self.assertNotIn("BRIDGE-CANARY", page("bridge"))
+        self.assertIn("private", page("bridge"))
+
+        self.write("memory/lessons/public-example.md", "---\ndescription: Visible example\n---\nBody\n")
+        self.addCleanup(os.remove, self.path("memory/lessons/public-example.md"))
+        self.assertNotIn("hidden", page("lessons"))
+        for count, visibility in enumerate(("Private", "private"), 1):
+            path = "memory/lessons/hidden-example-%d.md" % count
+            self.write(path, "---\nvisibility: %s\ndescription: LESSON-CANARY\n---\nBody\n" % visibility)
+            self.addCleanup(os.remove, self.path(path))
+            lessons = page("lessons")
+            self.assertIn("Visible example", lessons)
+            self.assertNotIn("LESSON-CANARY", lessons)
+            self.assertNotIn("hidden-example", lessons)
+            self.assertIn("%d private lesson%s hidden" % (count, "" if count == 1 else "s"), lessons)
 
     def test_open_stop_and_open_again(self):
         with socket.socket() as s:
@@ -1608,6 +1667,42 @@ class TestSyncedLogs(Base):
         self.assertEqual(self.run_script("machine.py", ["setup"]).returncode, 0)
         st = json.loads(self.run_script("setup.py", ["status"]).stdout.decode("utf-8"))
         self.assertTrue(st["hooks_on_this_machine"])
+
+
+class TestDoctorMemoryLinks(Base):
+    def test_reports_broken_memory_wikilinks_in_text_only(self):
+        clean = self.run_script("doctor.py")
+        clean_json = self.run_script("doctor.py", ["--json"])
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+        self.assertEqual(clean_json.returncode, 0, clean_json.stderr)
+        self.assertNotIn(b"memory wikilinks", clean.stdout)
+
+        self.write("memory/details/Kept.md", "# A kept note\n\n[[../Doctor Links]]\n")
+        self.write("memory/details/attachment.txt", "[[Not a Markdown source]]")
+        self.write(
+            "memory/Doctor Links.md",
+            "[[Kept#Heading|Nice]] [[details/Kept.md]] [[attachment.txt]] [[Missing#Heading|Alias]]\n\n"
+            "```md\n[[Backtick example]]\n```\n\n"
+            "~~~\n[[Tilde example]]\n~~~\n\n"
+            "    [[Indented example]]\n\n"
+            "`[[Inline example]]`\n\n"
+            "# Heading [[ATX heading link]]\n    [[ATX code example]]\n\n"
+            "Heading [[Setext heading link]]\n-------\n    [[Setext code example]]\n\n"
+            "Paragraph text\n    [[Legitimate continuation]]\n",
+        )
+        result = self.run_script("doctor.py")
+        self.assertEqual(result.returncode, clean.returncode, result.stderr)
+        link_lines = [line for line in result.stdout.decode("utf-8").splitlines() if "memory wikilinks" in line]
+        self.assertEqual(len(link_lines), 1, result.stdout)
+        self.assertTrue(link_lines[0].startswith("warn"))
+        self.assertIn("4 broken link", link_lines[0])
+        for target in ("Missing", "ATX heading link", "Setext heading link", "Legitimate continuation"):
+            self.assertIn("memory/Doctor Links.md -> " + target, link_lines[0])
+        self.assertNotIn("code example", link_lines[0])
+
+        result_json = self.run_script("doctor.py", ["--json"])
+        self.assertEqual(result_json.returncode, clean_json.returncode, result_json.stderr)
+        self.assertEqual(json.loads(result_json.stdout), json.loads(clean_json.stdout))
 
 
 class TestWorkers(Base):
