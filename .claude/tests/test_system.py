@@ -1198,6 +1198,36 @@ class TestBrainWeb(Base):
         self.assertIn("older version", out)
         self.assertIn("process 4242", out)
 
+    def test_private_notes_stay_out_of_the_web_view(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        self.web("open", "--no-browser", "--port", str(port))
+        self.addCleanup(self.web, "stop")
+
+        def page(tab):
+            status, body = self.get(port, "127.0.0.1", "/?tab=" + tab)
+            self.assertEqual(status, 200)
+            return body.decode("utf-8").split("<main>")[1].split("</main>")[0]
+
+        self.addCleanup(self.write, "memory/Last-Session.md", self.read("memory/Last-Session.md"))
+        self.write("memory/Last-Session.md", "---\nvisibility: PRIVATE\n---\nBRIDGE-CANARY\n")
+        self.assertNotIn("BRIDGE-CANARY", page("bridge"))
+        self.assertIn("private", page("bridge"))
+
+        self.write("memory/lessons/public-example.md", "---\ndescription: Visible example\n---\nBody\n")
+        self.addCleanup(os.remove, self.path("memory/lessons/public-example.md"))
+        self.assertNotIn("hidden", page("lessons"))
+        for count, visibility in enumerate(("Private", "private"), 1):
+            path = "memory/lessons/hidden-example-%d.md" % count
+            self.write(path, "---\nvisibility: %s\ndescription: LESSON-CANARY\n---\nBody\n" % visibility)
+            self.addCleanup(os.remove, self.path(path))
+            lessons = page("lessons")
+            self.assertIn("Visible example", lessons)
+            self.assertNotIn("LESSON-CANARY", lessons)
+            self.assertNotIn("hidden-example", lessons)
+            self.assertIn("%d private lesson%s hidden" % (count, "" if count == 1 else "s"), lessons)
+
     def test_open_stop_and_open_again(self):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
@@ -1637,6 +1667,42 @@ class TestSyncedLogs(Base):
         self.assertEqual(self.run_script("machine.py", ["setup"]).returncode, 0)
         st = json.loads(self.run_script("setup.py", ["status"]).stdout.decode("utf-8"))
         self.assertTrue(st["hooks_on_this_machine"])
+
+
+class TestDoctorMemoryLinks(Base):
+    def test_reports_broken_memory_wikilinks_in_text_only(self):
+        clean = self.run_script("doctor.py")
+        clean_json = self.run_script("doctor.py", ["--json"])
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+        self.assertEqual(clean_json.returncode, 0, clean_json.stderr)
+        self.assertNotIn(b"memory wikilinks", clean.stdout)
+
+        self.write("memory/details/Kept.md", "# A kept note\n\n[[../Doctor Links]]\n")
+        self.write("memory/details/attachment.txt", "[[Not a Markdown source]]")
+        self.write(
+            "memory/Doctor Links.md",
+            "[[Kept#Heading|Nice]] [[details/Kept.md]] [[attachment.txt]] [[Missing#Heading|Alias]]\n\n"
+            "```md\n[[Backtick example]]\n```\n\n"
+            "~~~\n[[Tilde example]]\n~~~\n\n"
+            "    [[Indented example]]\n\n"
+            "`[[Inline example]]`\n\n"
+            "# Heading [[ATX heading link]]\n    [[ATX code example]]\n\n"
+            "Heading [[Setext heading link]]\n-------\n    [[Setext code example]]\n\n"
+            "Paragraph text\n    [[Legitimate continuation]]\n",
+        )
+        result = self.run_script("doctor.py")
+        self.assertEqual(result.returncode, clean.returncode, result.stderr)
+        link_lines = [line for line in result.stdout.decode("utf-8").splitlines() if "memory wikilinks" in line]
+        self.assertEqual(len(link_lines), 1, result.stdout)
+        self.assertTrue(link_lines[0].startswith("warn"))
+        self.assertIn("4 broken link", link_lines[0])
+        for target in ("Missing", "ATX heading link", "Setext heading link", "Legitimate continuation"):
+            self.assertIn("memory/Doctor Links.md -> " + target, link_lines[0])
+        self.assertNotIn("code example", link_lines[0])
+
+        result_json = self.run_script("doctor.py", ["--json"])
+        self.assertEqual(result_json.returncode, clean_json.returncode, result_json.stderr)
+        self.assertEqual(json.loads(result_json.stdout), json.loads(clean_json.stdout))
 
 
 class TestWorkers(Base):

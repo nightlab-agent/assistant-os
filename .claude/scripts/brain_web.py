@@ -89,22 +89,33 @@ def md(text):
 
 
 def memory_file(name):
-    _, body = lib.frontmatter(lib.read_text(os.path.join(lib.MEMORY_DIR, name), "*(%s is missing)*" % name))
+    meta, body = lib.frontmatter(lib.read_text(os.path.join(lib.MEMORY_DIR, name), "*(%s is missing)*" % name))
+    if meta.get("visibility", "").lower() == "private":
+        return "<p>This note is private.</p>"
     return md(body)
 
 
 def tab_lessons():
     rows = []
+    hidden = 0
     if os.path.isdir(lib.LESSONS_DIR):
         for f in sorted(os.listdir(lib.LESSONS_DIR)):
             if f.endswith(".md") and f != "INDEX.md":
                 meta, body = lib.frontmatter(lib.read_text(os.path.join(lib.LESSONS_DIR, f), ""))
+                if meta.get("visibility", "").lower() == "private":
+                    hidden += 1
+                    continue
                 if lib.has_secret(body):
                     continue
                 rows.append("<tr><td><b>%s</b><br><span class=mut>%s</span></td><td>%s</td></tr>" % (
                     html.escape(f[:-3]), html.escape(meta.get("confidence", "unknown")),
                     html.escape(meta.get("description", ""))))
-    return "<table><tr><th>Lesson</th><th>What it says</th></tr>%s</table>" % "".join(rows) if rows else "<p>No lessons yet.</p>"
+    notice = ""
+    if hidden:
+        notice = "<p class=mut>%d private lesson%s hidden.</p>" % (hidden, "" if hidden == 1 else "s")
+    if not rows:
+        return notice or "<p>No lessons yet.</p>"
+    return notice + "<table><tr><th>Lesson</th><th>What it says</th></tr>%s</table>" % "".join(rows)
 
 
 def tab_work():

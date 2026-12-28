@@ -5,6 +5,8 @@
 - **Guard, git identity:** with `git_email` set in `.claude/installed.json` (or `setup.py init --git-email`),
   a `git commit` in a repository with another `user.email` gets a warning that shows both addresses. It
   does not block. Without `git_email` nothing changes.
+- **Web view:** hide private memory notes and lessons and show how many private lessons are hidden.
+- **Doctor:** warns about broken wikilinks in memory in its text report.
 - **Work log:** use `recap --project NAME` to filter by project before applying the record limit.
 - **Daily log:** compaction and session end update the same session entry. Sessions that cross midnight
   stay on their start date, and a failed model refresh keeps the previous summary.
